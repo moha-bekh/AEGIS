@@ -1,0 +1,29 @@
+# Phase 35 (docs/phase-35.md): classic policies on sched_ext vs the guest kernel's own fair class.
+#   DEVLOCK_AGENT=<name> scripts/devlock.sh build -- vm/build-portable.sh
+#   DEVLOCK_AGENT=<name> scripts/devlock.sh build -- vm/tb-run.sh [--only arch-c4,debian12-c4]
+# debian12-c4: kernel 6.1 = the last CFS of a major distribution (no sched_ext: native only).
+
+[defaults]
+memory = "2G"
+cpus = 4
+timeout = "120m"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+
+[[target]]
+name = "debian12-c4"
+image = "debian-12"
+
+# control for debian12-c4: same distribution kernel config family, EEVDF (6.12), no sched_ext
+[[target]]
+name = "debian13-c4"
+image = "debian-13"
+
+[run]
+command = "sh ./tb-guest.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

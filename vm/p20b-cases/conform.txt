@@ -1,0 +1,12 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+eevdf-conform-a partial eevdf conform 0
+p10-sw-conform-a switchall p10 conform 0
+fk-sw-conform-a switchall p10+fk conform 0
+p10-part-conform-a partial p10 conform 0
+fk-part-conform-a partial p10+fk conform 0
+eevdf-conform-b partial eevdf conform 0
+p10-sw-conform-b switchall p10 conform 0
+fk-sw-conform-b switchall p10+fk conform 0
+cg-sw-conform-a switchall p10+cg conform 0
+cg-part-conform-a partial p10+cg conform 0
+cg-sw-conform-b switchall p10+cg conform 0

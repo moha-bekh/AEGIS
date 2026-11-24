@@ -1,0 +1,120 @@
+From 6bc0ca6dfdb332c8c951673eb3c4a13589968cf4 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:47:40 +0100
+Subject: [PATCH 5/6] sched/fair: Aegis: CONFIG_SCHED_AEGIS_DEFAULT turns every
+ AEGIS_* feature on at boot
+
+For a kernel that ships Aegis as its scheduler (linux-aegis). The features stay switchable at run
+time through /sys/kernel/debug/sched/features. SCHED_FEAT() pastes its second argument into
+jump_label_key__ and static_key_, so AEGIS_ON has aliases for both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/Kconfig.preempt  | 14 ++++++++++++++
+ kernel/sched/features.h | 43 +++++++++++++++++++++++++++--------------
+ 2 files changed, 42 insertions(+), 15 deletions(-)
+
+diff --git a/kernel/Kconfig.preempt b/kernel/Kconfig.preempt
+index f294dad43..17c3a1a00 100644
+--- a/kernel/Kconfig.preempt
++++ b/kernel/Kconfig.preempt
+@@ -170,6 +170,20 @@ config SCHED_CORE
+ 	  which is the likely usage by Linux distributions, there should
+ 	  be no measurable impact on performance.
+ 
++config SCHED_AEGIS_DEFAULT
++	bool "Aegis adaptive latency policy on at boot"
++	default n
++	help
++	  The fair class (EEVDF) carries the Aegis policy behind the AEGIS_*
++	  scheduler features: a per-task classifier (interactive, I/O, mixed,
++	  CPU-bound) that gives latency tasks a short slice and lets them
++	  preempt CPU-bound ones. With this option every AEGIS_* feature is on
++	  from boot; each can still be turned off at run time through
++	  /sys/kernel/debug/sched/features (NO_AEGIS_...). Without it they are
++	  all off and the scheduler is plain EEVDF.
++
++	  If unsure, say N.
++
+ config SCHED_CLASS_EXT
+ 	bool "Extensible Scheduling Class"
+ 	depends on BPF_SYSCALL && BPF_JIT && DEBUG_INFO_BTF
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 2a28d0f33..9e1560249 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -146,43 +146,56 @@ SCHED_FEAT(NI_RATE, true)
+ /*
+  * Aegis (adaptive policy ported from the Aegis sched_ext scheduler). All off: plain EEVDF.
+  * AEGIS_CLASSIFY feeds the per-task classifier that every other AEGIS_* feature reads.
+- */
+-SCHED_FEAT(AEGIS_CLASSIFY, false)
++ * CONFIG_SCHED_AEGIS_DEFAULT turns them all on at boot (linux-aegis); they stay switchable in
++ * /sys/kernel/debug/sched/features. SCHED_FEAT() pastes its second argument, hence the aliases.
++ */
++#ifndef AEGIS_ON
++# ifdef CONFIG_SCHED_AEGIS_DEFAULT
++#  define AEGIS_ON			true
++#  define jump_label_key__AEGIS_ON	STATIC_KEY_INIT_TRUE
++#  define static_key_AEGIS_ON		static_key_true
++# else
++#  define AEGIS_ON			false
++#  define jump_label_key__AEGIS_ON	STATIC_KEY_INIT_FALSE
++#  define static_key_AEGIS_ON		static_key_false
++# endif
++#endif
++SCHED_FEAT(AEGIS_CLASSIFY, AEGIS_ON)
+ /* B: latency classes and unclassified tasks request a short slice (earlier deadline) */
+-SCHED_FEAT(AEGIS_LAT_SLICE, false)
++SCHED_FEAT(AEGIS_LAT_SLICE, AEGIS_ON)
+ /* A: a waking latency task preempts a cpu_bound current task */
+-SCHED_FEAT(AEGIS_PREEMPT, false)
++SCHED_FEAT(AEGIS_PREEMPT, AEGIS_ON)
+ /* A: with no idle CPU, a waking latency task goes to a CPU running a cpu_bound task */
+-SCHED_FEAT(AEGIS_VICTIM, false)
++SCHED_FEAT(AEGIS_VICTIM, AEGIS_ON)
+ /* E: at the tick, a non-latency task yields to a latency task the unprotected pick prefers */
+-SCHED_FEAT(AEGIS_TICK, false)
++SCHED_FEAT(AEGIS_TICK, AEGIS_ON)
+ /* E': same check aegis_lat_timer_ns after a latency wakeup that did not preempt */
+-SCHED_FEAT(AEGIS_LAT_TIMER, false)
++SCHED_FEAT(AEGIS_LAT_TIMER, AEGIS_ON)
+ /* light sleepers (CPU share <= aegis_head_pm) wake with lag >= 0 at the head of the queue */
+-SCHED_FEAT(AEGIS_HEAD, false)
++SCHED_FEAT(AEGIS_HEAD, AEGIS_ON)
+ /* honour WF_SYNC only from latency wakers, or wakers that learned to block right after */
+-SCHED_FEAT(AEGIS_SYNC, false)
++SCHED_FEAT(AEGIS_SYNC, AEGIS_ON)
+ /* a waking per-CPU kernel thread preempts its CPU */
+-SCHED_FEAT(AEGIS_KTHREAD, false)
++SCHED_FEAT(AEGIS_KTHREAD, AEGIS_ON)
+ /* ADR 0026: wakeups of not-yet-classified tasks may preempt a cpu_bound task, like latency ones */
+-SCHED_FEAT(AEGIS_PREEMPT_UNKNOWN, false)
++SCHED_FEAT(AEGIS_PREEMPT_UNKNOWN, AEGIS_ON)
+ /* ADR 0030: a light mixed task (CPU share <= 500 permille) may preempt a cpu_bound task */
+-SCHED_FEAT(AEGIS_PREEMPT_MIXED, false)
++SCHED_FEAT(AEGIS_PREEMPT_MIXED, AEGIS_ON)
+ /*
+  * ADR 0035: while unclassified tasks use more than 150 permille of the machine for two 500 ms
+  * windows in a row (a stream of new CPU-heavy tasks, make -j), an unclassified task whose
+  * current burst exceeds 5 ms is treated as mixed: no short slice, no preemption
+  */
+-SCHED_FEAT(AEGIS_CHURN, false)
++SCHED_FEAT(AEGIS_CHURN, AEGIS_ON)
+ /*
+  * ADR 0036: while latency-class tasks above 800 permille of CPU use more than 250 permille of
+  * the machine for two windows (600 permille while on, off after 6 cool windows), such a task is
+  * treated as mixed
+  */
+-SCHED_FEAT(AEGIS_LATCAP, false)
++SCHED_FEAT(AEGIS_LATCAP, AEGIS_ON)
+ /*
+  * ADR 0022: a group of >= 32 tasks with the same comm that together use >= 4 CPUs with a mean
+  * burst <= 500 us (hackbench, message storms) is background work: treated as cpu_bound (no short
+  * slice; latency wakeups preempt it)
+  */
+-SCHED_FEAT(AEGIS_AUTOBG, false)
++SCHED_FEAT(AEGIS_AUTOBG, AEGIS_ON)
+-- 
+2.56.1
+

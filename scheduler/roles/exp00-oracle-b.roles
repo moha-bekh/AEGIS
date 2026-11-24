@@ -1,0 +1,13 @@
+# EXP-00 oracle B (whole rpc chain latency-critical) (perfect labels, hand-written): what a perfect predictor could tell Aegis.
+# hackbench (perf bench sched messaging): throughput work, never latency-critical
+bg      comm=sched-messaging
+bg      comm=perf
+# R7 desktop: the kernel build is background work
+bg      comm=cc1
+bg      comm=as
+bg      comm=ld
+bg      comm=make
+# R8/R9: clients wait on replies (latency), servers and backends are throughput
+fg      comm=rpc-cli-
+fg      comm=rpc-srv-
+fg      comm=rpc-be-

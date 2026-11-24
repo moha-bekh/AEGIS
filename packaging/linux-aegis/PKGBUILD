@@ -1,0 +1,159 @@
+# linux-aegis: Linux 7.3.5 with the Aegis policy in the fair class, on at boot (plan step 10).
+#
+# Build (no root, nothing installed):   packaging/linux-aegis/prepare-sources.sh && cd packaging/linux-aegis && makepkg
+# Host with rustup (rust-src component) and cargo-installed bindgen-cli instead of the pacman packages,
+# and a local pahole: PAHOLE=/path/to/pahole makepkg --nodeps
+# Install is the user's decision (kernel + reboot): see README.md.
+#
+# Sources are local: a `git archive` of v7.3.5 from the kernel worktree, the patches exported to
+# vm/kfair/patches/aegis-fair-7.3, and the running Arch kernel's configuration.
+
+pkgbase=linux-aegis
+pkgver=7.3.5.aegis1
+pkgrel=1
+pkgdesc='Linux with the Aegis adaptive latency policy in the fair class (EEVDF)'
+url='https://github.com/moha-bekh/AEGIS'
+arch=(x86_64)
+license=(GPL-2.0-only)
+makedepends=(bc cpio gettext libelf pahole perl python rust rust-bindgen rust-src tar xz zstd)
+options=(!debug !strip)
+_srcname=linux-7.3.5
+source=(
+  "$_srcname.tar.zst"
+  config
+  0001-sched-fair-Add-the-Aegis-adaptive-latency-policy-beh.patch
+  0002-sched-fair-Aegis-adapt-to-7.3-set_next_buddy-takes-t.patch
+  0003-sched-fair-Aegis-port-ADR-0026-0030-0035-0036-AEGIS_.patch
+  0004-sched-fair-Aegis-port-ADR-0022-AEGIS_AUTOBG-massive-.patch
+  0005-sched-fair-Aegis-CONFIG_SCHED_AEGIS_DEFAULT-turns-ev.patch
+  0006-sched-Aegis-sysctl_sched_features-is-an-unsigned-lon.patch
+  linux-aegis.preset
+)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+
+export KBUILD_BUILD_HOST=archlinux
+export KBUILD_BUILD_USER=$pkgbase
+export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+_make() { make ${PAHOLE:+PAHOLE="$PAHOLE"} "$@"; }
+
+prepare() {
+  cd $_srcname
+  echo "-aegis" > localversion.20-pkgname
+  local p
+  for p in "${source[@]}"; do
+    [[ $p == *.patch ]] || continue
+    echo "Applying $p"
+    patch -Np1 < "../$p"
+  done
+  cp ../config .config
+  scripts/config --enable SCHED_AEGIS_DEFAULT --set-str LOCALVERSION "" --disable LOCALVERSION_AUTO
+  _make olddefconfig
+  grep -qx 'CONFIG_SCHED_AEGIS_DEFAULT=y' .config || { echo "SCHED_AEGIS_DEFAULT did not survive olddefconfig" >&2; return 1; }
+  grep -qx 'CONFIG_RUST=y' .config || { echo "CONFIG_RUST dropped: Rust toolchain not usable (make rustavailable)" >&2; return 1; }
+  diff -u ../config .config || :
+  _make -s kernelrelease > version
+  echo "Prepared $pkgbase version $(<version)"
+}
+
+build() {
+  cd $_srcname
+  _make all
+  _make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
+}
+
+_package() {
+  pkgdesc="The $pkgdesc kernel and modules"
+  depends=(coreutils initramfs kmod)
+  optdepends=('linux-firmware: firmware images needed for some devices'
+              'nvidia-open-dkms: NVIDIA driver for this kernel (nvidia-open is built for linux only)')
+  provides=(KSMBD-MODULE NTSYNC-MODULE VIRTUALBOX-GUEST-MODULES WIREGUARD-MODULE)
+  backup=(etc/mkinitcpio.d/$pkgbase.preset)
+
+  cd $_srcname
+  local modulesdir="$pkgdir/usr/lib/modules/$(<version)"
+
+  echo "Installing boot image..."
+  # systemd's kernel-install and mkinitcpio find the image here
+  install -Dm644 "$(_make -s image_name)" "$modulesdir/vmlinuz"
+  # mkinitcpio's pacman hook names the image and the preset after this
+  echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
+
+  echo "Installing modules..."
+  ZSTD_CLEVEL=19 _make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
+    DEPMOD=/doesnt/exist modules_install
+  rm -f "$modulesdir"/build
+
+  # own preset: a separate unified kernel image beside arch-linux.efi, nothing else touched
+  install -Dm644 ../linux-aegis.preset "$pkgdir/etc/mkinitcpio.d/$pkgbase.preset"
+}
+
+_package-headers() {
+  pkgdesc="Headers and scripts for building modules for the $pkgdesc kernel"
+  depends=(pahole)
+
+  cd $_srcname
+  local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
+
+  echo "Installing build files..."
+  install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map localversion.* version vmlinux
+  install -Dt "$builddir/kernel" -m644 kernel/Makefile
+  install -Dt "$builddir/arch/x86" -m644 arch/x86/Makefile
+  cp -t "$builddir" -a scripts
+  ln -srt "$builddir" "$builddir/scripts/gdb/vmlinux-gdb.py"
+  install -Dt "$builddir/tools/objtool" tools/objtool/objtool
+  [[ -x tools/bpf/resolve_btfids/resolve_btfids ]] && install -Dt "$builddir/tools/bpf/resolve_btfids" tools/bpf/resolve_btfids/resolve_btfids
+
+  echo "Installing headers..."
+  cp -t "$builddir" -a include
+  cp -t "$builddir/arch/x86" -a arch/x86/include
+  install -Dt "$builddir/arch/x86/kernel" -m644 arch/x86/kernel/asm-offsets.s
+  install -Dt "$builddir/drivers/md" -m644 drivers/md/*.h
+  install -Dt "$builddir/net/mac80211" -m644 net/mac80211/*.h
+  install -Dt "$builddir/drivers/media/i2c" -m644 drivers/media/i2c/msp3400-driver.h
+  install -Dt "$builddir/drivers/media/usb/dvb-usb" -m644 drivers/media/usb/dvb-usb/*.h
+  install -Dt "$builddir/drivers/media/dvb-frontends" -m644 drivers/media/dvb-frontends/*.h
+  install -Dt "$builddir/drivers/media/tuners" -m644 drivers/media/tuners/*.h
+  install -Dt "$builddir/drivers/iio/common/hid-sensors" -m644 drivers/iio/common/hid-sensors/*.h
+  install -Dt "$builddir" -m644 tools/bpf/bpftool/vmlinux.h
+
+  echo "Installing KConfig files..."
+  find . -name 'Kconfig*' -exec install -Dm644 {} "$builddir/{}" \;
+
+  echo "Removing unneeded architectures..."
+  local arch
+  for arch in "$builddir"/arch/*/; do
+    [[ $arch = */x86/ ]] && continue
+    rm -r "$arch"
+  done
+
+  echo "Removing documentation..."
+  rm -r "$builddir/Documentation" 2>/dev/null || :
+
+  echo "Removing broken symlinks..."
+  find -L "$builddir" -type l -printf 'Removing %P\n' -delete
+
+  echo "Removing loose objects..."
+  find "$builddir" -type f -name '*.o' -printf 'Removing %P\n' -delete
+
+  echo "Stripping build tools..."
+  local file
+  while read -rd '' file; do
+    case "$(file -Sib "$file")" in
+      application/x-sharedlib\;*) strip -v --strip-unneeded "$file" ;;
+      application/x-executable\;*|application/x-pie-executable\;*) strip -v --strip-all "$file" ;;
+    esac
+  done < <(find "$builddir" -type f -perm -u+x ! -name vmlinux -print0)
+  strip -v --strip-debug "$builddir/vmlinux"
+
+  echo "Adding symlink..."
+  mkdir -p "$pkgdir/usr/src"
+  ln -sr "$builddir" "$pkgdir/usr/src/$pkgbase"
+}
+
+pkgname=("$pkgbase" "$pkgbase-headers")
+for _p in "${pkgname[@]}"; do
+  eval "package_$_p() {
+    $(declare -f "_package${_p#$pkgbase}")
+    _package${_p#$pkgbase}
+  }"
+done

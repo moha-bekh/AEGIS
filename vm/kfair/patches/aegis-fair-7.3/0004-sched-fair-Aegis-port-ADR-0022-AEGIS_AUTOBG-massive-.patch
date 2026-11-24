@@ -1,0 +1,201 @@
+From 68856bfc3135d91ba4f4c3f11421c3e448c93c51 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:54:57 +0100
+Subject: [PATCH 4/6] sched/fair: Aegis: port ADR 0022 (AEGIS_AUTOBG: massive
+ comm groups are background work)
+
+---
+ include/linux/sched.h   |  3 ++
+ kernel/sched/fair.c     | 99 ++++++++++++++++++++++++++++++++++++++++-
+ kernel/sched/features.h |  6 +++
+ 3 files changed, 106 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 95e0f635b..cdff8351b 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -647,6 +647,9 @@ struct sched_aegis {
+ 	u8				cls_init;
+ 	u8				on_cpu;
+ 	u8				block_d;
++	u8				grp_idx;	/* AEGIS_AUTOBG: slot of the comm group, 0xff: none */
++	u32				grp_key;	/* hash of comm */
++	u32				grp_gen;	/* gate window the task was last counted in */
+ };
+ 
+ struct sched_rt_entity {
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index d44243f05..3785a694f 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -24,6 +24,7 @@
+ #include <linux/mmap_lock.h>
+ #include <linux/hugetlb_inline.h>
+ #include <linux/jiffies.h>
++#include <linux/jhash.h>
+ #include <linux/mm_api.h>
+ #include <linux/highmem.h>
+ #include <linux/hrtimer.h>
+@@ -1313,13 +1314,14 @@ enum aegis_stat {
+ 	AEGIS_ST_LAT_HOT,	/* 500 ms windows with the latency cap on (AEGIS_LATCAP) */
+ 	AEGIS_ST_PREEMPT_UNK,	/* preemptions by unclassified tasks */
+ 	AEGIS_ST_PREEMPT_MIX,	/* preemptions by light mixed tasks */
++	AEGIS_ST_BG_GROUP,	/* gate windows that tagged a comm group as background (AEGIS_AUTOBG) */
+ 	AEGIS_NR_STATS,
+ };
+ 
+ static const char * const aegis_stat_names[AEGIS_NR_STATS] = {
+ 	"windows", "preempt", "victim", "tick", "timer_arm", "timer_end", "head",
+ 	"sync_strip", "sync_keep", "ineligible", "lat_wait", "unk_hot", "lat_hot",
+-	"preempt_unknown", "preempt_mixed",
++	"preempt_unknown", "preempt_mixed", "bg_group",
+ };
+ 
+ struct aegis_cpu {
+@@ -1357,6 +1359,93 @@ void aegis_stats_show(struct seq_file *m)
+ #define AEGIS_LAT_COOL_WINS	6
+ 
+ static bool aegis_unk_hot, aegis_lat_hot;
++
++#define AEGIS_GRP_SLOTS		128
++#define AEGIS_BG_MIN_TASKS	32
++#define AEGIS_BG_MIN_CPUS	4
++#define AEGIS_BG_MAX_BURST_NS	(500 * NSEC_PER_USEC)
++
++/* AEGIS_AUTOBG: per-comm groups, accumulated over one gate window, judged when it rolls */
++struct aegis_grp {
++	u32		key;		/* hash of comm, 0: free */
++	u32		gen;		/* gate window of the counters */
++	atomic_t	tasks;
++	atomic64_t	cpu_ns;
++	atomic64_t	burst_ns;
++	atomic_t	bursts;
++	bool		bg;		/* judged background at the last roll */
++};
++static struct aegis_grp aegis_grp[AEGIS_GRP_SLOTS];
++static u32 aegis_gate_gen = 1;
++
++static inline bool aegis_bg(struct task_struct *p)
++{
++	u8 i = p->aegis.grp_idx;
++
++	return sched_feat(AEGIS_AUTOBG) && i < AEGIS_GRP_SLOTS &&
++	       READ_ONCE(aegis_grp[i].key) == p->aegis.grp_key && READ_ONCE(aegis_grp[i].bg);
++}
++
++/* At the close of a classifier window: add this window's activity to the task's comm group */
++static void aegis_grp_account(struct task_struct *p, u64 cpu, u32 bursts, u64 burst_sum)
++{
++	struct sched_aegis *a = &p->aegis;
++	u32 key = jhash(p->comm, strnlen(p->comm, TASK_COMM_LEN), 0x6165) | 1, gen = READ_ONCE(aegis_gate_gen);
++	struct aegis_grp *g = &aegis_grp[key % AEGIS_GRP_SLOTS];
++	u32 gk = READ_ONCE(g->key), gg = READ_ONCE(g->gen);
++
++	a->grp_idx = key % AEGIS_GRP_SLOTS;
++	a->grp_key = key;
++	if (gk != key) {
++		/* take over a slot left over from an older window, never a live one */
++		if (gk && gg + 2 > gen)
++			return;
++		if (cmpxchg(&g->key, gk, key) != gk)
++			return;
++		WRITE_ONCE(g->bg, false);
++		gg = 0;
++	}
++	if (gg != gen && cmpxchg(&g->gen, gg, gen) == gg) {
++		atomic_set(&g->tasks, 0);
++		atomic64_set(&g->cpu_ns, 0);
++		atomic64_set(&g->burst_ns, 0);
++		atomic_set(&g->bursts, 0);
++	}
++	if (a->grp_gen != gen) {
++		a->grp_gen = gen;
++		atomic_inc(&g->tasks);
++	}
++	atomic64_add(cpu, &g->cpu_ns);
++	atomic64_add(burst_sum, &g->burst_ns);
++	atomic_add(bursts, &g->bursts);
++}
++
++/* Gate roll: judge every group counted in the window that just ended */
++static void aegis_grp_judge(u64 span)
++{
++	u32 gen = READ_ONCE(aegis_gate_gen);
++	int i, n = 0;
++
++	for (i = 0; i < AEGIS_GRP_SLOTS; i++) {
++		struct aegis_grp *g = &aegis_grp[i];
++		u32 nb;
++		bool bg = false;
++
++		if (!READ_ONCE(g->key))
++			continue;
++		if (READ_ONCE(g->gen) == gen) {
++			nb = atomic_read(&g->bursts);
++			bg = atomic_read(&g->tasks) >= AEGIS_BG_MIN_TASKS &&
++			     (u64)atomic64_read(&g->cpu_ns) >= AEGIS_BG_MIN_CPUS * span &&
++			     nb && div_u64(atomic64_read(&g->burst_ns), nb) <= AEGIS_BG_MAX_BURST_NS;
++		}
++		WRITE_ONCE(g->bg, bg);
++		n += bg;
++	}
++	if (n)
++		aegis_stat_inc(AEGIS_ST_BG_GROUP);
++	WRITE_ONCE(aegis_gate_gen, gen + 1);
++}
+ static u64 aegis_gate_start, aegis_unk_last, aegis_lat_last;
+ static u32 aegis_unk_streak, aegis_lat_streak, aegis_lat_cool;
+ 
+@@ -1378,6 +1467,8 @@ static inline u8 aegis_cls(struct task_struct *p)
+ {
+ 	u8 c = READ_ONCE(p->aegis.cls);
+ 
++	if (aegis_bg(p))
++		return AEGIS_CPU_BOUND;
+ 	if (c == AEGIS_UNKNOWN && sched_feat(AEGIS_CHURN) && READ_ONCE(aegis_unk_hot) &&
+ 	    p->aegis.burst_acc >= AEGIS_UNK_BURST_NS)
+ 		return AEGIS_MIXED;
+@@ -1408,7 +1499,7 @@ static void aegis_gate_account(struct task_struct *p, u64 d)
+ 	u8 c = READ_ONCE(p->aegis.cls);
+ 	int cpu;
+ 
+-	if (!sched_feat(AEGIS_CHURN) && !sched_feat(AEGIS_LATCAP))
++	if (!sched_feat(AEGIS_CHURN) && !sched_feat(AEGIS_LATCAP) && !sched_feat(AEGIS_AUTOBG))
+ 		return;
+ 	ac = this_cpu_ptr(&aegis_cpu);
+ 	if (c == AEGIS_UNKNOWN)
+@@ -1425,6 +1516,8 @@ static void aegis_gate_account(struct task_struct *p, u64 d)
+ 		tu += READ_ONCE(per_cpu_ptr(&aegis_cpu, cpu)->unk_ns);
+ 		tl += READ_ONCE(per_cpu_ptr(&aegis_cpu, cpu)->lat_ns);
+ 	}
++	if (ws && sched_feat(AEGIS_AUTOBG))
++		aegis_grp_judge(now - ws);
+ 	if (ws) {
+ 		bool hot = aegis_win_gate(tu - aegis_unk_last, now - ws, AEGIS_CHURN_PM, &aegis_unk_streak);
+ 
+@@ -1585,6 +1678,8 @@ static void aegis_roll(struct task_struct *p, u64 now)
+ 		return;
+ 	aegis_charge(p);
+ 	aegis_classify(a, now - a->win_start);
++	if (sched_feat(AEGIS_AUTOBG))
++		aegis_grp_account(p, a->w_cpu, a->w_bursts, a->w_burst_sum);
+ 	a->win_start = now;
+ 	a->w_cpu = a->w_blk_s = a->w_blk_d = a->w_burst_sum = 0;
+ 	a->w_wakeups = a->w_bursts = 0;
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 3db9d049b..2a28d0f33 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -180,3 +180,9 @@ SCHED_FEAT(AEGIS_CHURN, false)
+  * treated as mixed
+  */
+ SCHED_FEAT(AEGIS_LATCAP, false)
++/*
++ * ADR 0022: a group of >= 32 tasks with the same comm that together use >= 4 CPUs with a mean
++ * burst <= 500 us (hackbench, message storms) is background work: treated as cpu_bound (no short
++ * slice; latency wakeups preempt it)
++ */
++SCHED_FEAT(AEGIS_AUTOBG, false)
+-- 
+2.56.1
+

@@ -1,0 +1,667 @@
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index c10456263..2b22f117c 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2192,7 +2192,14 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
+ 	 */
+ 	uclamp_rq_inc(rq, p, flags);
+ 
+-	p->sched_class->enqueue_task(rq, p, flags);
++	{
++		u64 t0 = scx_cost_t0();
++		int cls = scx_cost_cls(p->sched_class);
++
++		p->sched_class->enqueue_task(rq, p, flags);
++		if (cls < 2)
++			scx_cost_add(SCXC_ENQ_F + cls, t0);
++	}
+ 
+ 	psi_enqueue(p, flags);
+ 
+@@ -2224,7 +2231,15 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 	 * and mark the task ->sched_delayed.
+ 	 */
+ 	uclamp_rq_dec(rq, p);
+-	return p->sched_class->dequeue_task(rq, p, flags);
++	{
++		u64 t0 = scx_cost_t0();
++		int cls = scx_cost_cls(p->sched_class);
++		bool ret = p->sched_class->dequeue_task(rq, p, flags);
++
++		if (cls < 2)
++			scx_cost_add(SCXC_DEQ_F + cls, t0);
++		return ret;
++	}
+ }
+ 
+ void activate_task(struct rq *rq, struct task_struct *p, int flags)
+@@ -3634,7 +3649,12 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
+ 	lockdep_assert_held(&p->pi_lock);
+ 
+ 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
++		u64 t0 = scx_cost_t0();
++		int cls = scx_cost_cls(p->sched_class);
++
+ 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
++		if (cls < 2)
++			scx_cost_add(SCXC_SEL_F + cls, t0);
+ 		*wake_flags |= WF_RQ_SELECTED;
+ 	} else {
+ 		cpu = cpumask_any(p->cpus_ptr);
+@@ -3918,9 +3938,11 @@ void sched_ttwu_pending(void *arg)
+ 	struct rq *rq = this_rq();
+ 	struct task_struct *p, *t;
+ 	struct rq_flags rf;
++	u64 cost_t0;
+ 
+ 	if (!llist)
+ 		return;
++	cost_t0 = scx_cost_t0();
+ 
+ 	rq_lock_irqsave(rq, &rf);
+ 	update_rq_clock(rq);
+@@ -3947,6 +3969,7 @@ void sched_ttwu_pending(void *arg)
+ 	 */
+ 	WRITE_ONCE(rq->ttwu_pending, 0);
+ 	rq_unlock_irqrestore(rq, &rf);
++	scx_cost_add(SCXC_PEND, cost_t0);
+ }
+ 
+ /*
+@@ -4276,6 +4299,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+ {
+ 	guard(preempt)();
+ 	int cpu, success = 0;
++	u64 cost_t0 = scx_cost_t0();
++	int cost_cls = scx_cost_cls(p->sched_class);
+ 
+ 	wake_flags |= WF_TTWU;
+ 
+@@ -4441,6 +4466,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+ out:
+ 	if (success)
+ 		ttwu_stat(p, task_cpu(p), wake_flags);
++	if (success && cost_cls < 2)
++		scx_cost_add(SCXC_TTWU_F + cost_cls, cost_t0);
+ 
+ 	return success;
+ }
+@@ -6154,8 +6181,37 @@ __pick_next_task(struct rq *rq, struct rq_flags *rf)
+ 
+ 	rq->dl_server = NULL;
+ 
+-	if (scx_enabled())
++	if (scx_enabled()) {
++		/*
++		 * scx-rpc-cost (SCX_FP_PICK): only ext tasks are queued (rq->nr_running counts
++		 * every class) and prev is ext or idle, so no class above ext has a task and
++		 * prev_balance() has nothing to pull for a higher class. If the ext class has
++		 * nothing either, let fair try a newidle pull (partial mode) before idling, as
++		 * the class walk would.
++		 */
++		if ((READ_ONCE(scx_fast_path) & SCX_FP_PICK) &&
++		    rq->nr_running == rq->scx.nr_running &&
++		    (rq->donor->sched_class == &ext_sched_class || rq->donor == rq->idle)) {
++			u64 t0 = scx_cost_t0();
++
++			p = ext_sched_class.pick_task(rq, rf);
++			if (unlikely(p == RETRY_TASK))
++				goto restart;
++			if (!p && !scx_switched_all()) {
++				p = pick_task_fair(rq, rf);
++				if (unlikely(p == RETRY_TASK))
++					goto restart;
++			}
++			if (!p)
++				p = pick_task_idle(rq, rf);
++			scx_cost_add(SCXC_XF_PICK, t0);
++			t0 = scx_cost_t0();
++			put_prev_set_next_task(rq, rq->donor, p);
++			scx_cost_add(SCXC_XF_PUTSET, t0);
++			return p;
++		}
+ 		goto restart;
++	}
+ 
+ 	/*
+ 	 * Optimization: we know that if all tasks are in the fair class we can
+@@ -6165,6 +6221,7 @@ __pick_next_task(struct rq *rq, struct rq_flags *rf)
+ 	 */
+ 	if (likely(!sched_class_above(rq->donor->sched_class, &fair_sched_class) &&
+ 		   rq->nr_running == rq->cfs.h_nr_queued)) {
++		u64 t0 = scx_cost_t0();
+ 
+ 		p = pick_task_fair(rq, rf);
+ 		if (unlikely(p == RETRY_TASK))
+@@ -6174,20 +6231,42 @@ __pick_next_task(struct rq *rq, struct rq_flags *rf)
+ 		if (!p)
+ 			p = pick_task_idle(rq, rf);
+ 
++		scx_cost_add(SCXC_FF_PICK, t0);
++		t0 = scx_cost_t0();
+ 		put_prev_set_next_task(rq, rq->donor, p);
++		scx_cost_add(SCXC_FF_PUTSET, t0);
+ 		return p;
+ 	}
+ 
+ restart:
+-	prev_balance(rq, rf);
++	{
++		u64 t0 = scx_cost_t0();
+ 
+-	for_each_active_class(class) {
+-		p = class->pick_task(rq, rf);
+-		if (unlikely(p == RETRY_TASK))
+-			goto restart;
+-		if (p) {
+-			put_prev_set_next_task(rq, rq->donor, p);
+-			return p;
++		prev_balance(rq, rf);
++		scx_cost_add(SCXC_PB_BAL, t0);
++	}
++
++	{
++		u64 ta = scx_cost_t0();
++
++		for_each_active_class(class) {
++			u64 t0 = scx_cost_t0();
++
++			if (class == &ext_sched_class)
++				scx_cost_add(SCXC_PB_ABOVE, ta);
++			p = class->pick_task(rq, rf);
++			if (class == &ext_sched_class)
++				scx_cost_add(SCXC_PB_EXT, t0);
++			else if (class == &idle_sched_class)
++				scx_cost_add(SCXC_PB_IDLE, t0);
++			if (unlikely(p == RETRY_TASK))
++				goto restart;
++			if (p) {
++				t0 = scx_cost_t0();
++				put_prev_set_next_task(rq, rq->donor, p);
++				scx_cost_add(SCXC_PB_PUTSET, t0);
++				return p;
++			}
+ 		}
+ 	}
+ 
+@@ -7192,7 +7271,13 @@ static void __sched notrace __schedule(int sched_mode)
+ 
+ pick_again:
+ 	assert_balance_callbacks_empty(rq);
+-	next = pick_next_task(rq, &rf);
++	{
++		u64 t0 = scx_cost_t0();
++		int pcls = scx_cost_cls(prev->sched_class);
++
++		next = pick_next_task(rq, &rf);
++		scx_cost_add(SCXC_PICK + 3 * pcls + scx_cost_cls(next->sched_class), t0);
++	}
+ 	rq->next_class = next->sched_class;
+ 	if (sched_proxy_exec()) {
+ 		struct task_struct *prev_donor = rq->donor;
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 40584b27e..72b50b321 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -493,6 +493,58 @@ static const struct file_operations fair_server_runtime_fops = {
+ 
+ static struct dentry *debugfs_sched;
+ 
++#ifdef CONFIG_SCHED_CLASS_EXT
++/* scx-rpc-cost: dump (read) or reset (write) the per-CPU hook costs, see ext.h */
++static const char * const scx_cost_names[SCXC_NR] = {
++	"ttwu_fair", "ttwu_ext", "select_fair", "select_ext", "enqueue_fair", "enqueue_ext",
++	"dequeue_fair", "dequeue_ext", "ttwu_pending",
++	"pick_fair_to_fair", "pick_fair_to_ext", "pick_fair_to_other",
++	"pick_ext_to_fair", "pick_ext_to_ext", "pick_ext_to_other",
++	"pick_other_to_fair", "pick_other_to_ext", "pick_other_to_other",
++	"pb_prev_balance", "pb_pick_above_ext", "pb_pick_ext", "pb_pick_idle", "pb_put_set",
++	"ff_pick", "ff_put_set", "xf_pick", "xf_put_set",
++};
++
++static int scx_cost_show(struct seq_file *m, void *v)
++{
++	int i, cpu;
++
++	for (i = 0; i < SCXC_NR; i++) {
++		u64 ns = 0, n = 0;
++
++		for_each_possible_cpu(cpu) {
++			ns += per_cpu(scx_cost, cpu).ns[i];
++			n += per_cpu(scx_cost, cpu).n[i];
++		}
++		seq_printf(m, "%s %llu %llu\n", scx_cost_names[i], n, ns);
++	}
++	return 0;
++}
++
++static int scx_cost_open(struct inode *inode, struct file *filp)
++{
++	return single_open(filp, scx_cost_show, NULL);
++}
++
++static ssize_t scx_cost_write(struct file *filp, const char __user *ubuf, size_t cnt,
++			      loff_t *ppos)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		memset(per_cpu_ptr(&scx_cost, cpu), 0, sizeof(struct scx_cost));
++	return cnt;
++}
++
++static const struct file_operations scx_cost_fops = {
++	.open		= scx_cost_open,
++	.write		= scx_cost_write,
++	.read		= seq_read,
++	.llseek		= seq_lseek,
++	.release	= single_release,
++};
++#endif
++
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ static ssize_t
+ sched_ext_server_runtime_write(struct file *filp, const char __user *ubuf,
+@@ -653,6 +705,10 @@ static __init int sched_init_debug(void)
+ 	debugfs_create_file("tunable_scaling", 0644, debugfs_sched, NULL, &sched_scaling_fops);
+ 	debugfs_create_u32("migration_cost_ns", 0644, debugfs_sched, &sysctl_sched_migration_cost);
+ 	debugfs_create_u32("nr_migrate", 0644, debugfs_sched, &sysctl_sched_nr_migrate);
++#ifdef CONFIG_SCHED_CLASS_EXT
++	debugfs_create_u32("ext_fast_path", 0644, debugfs_sched, &scx_fast_path);
++	debugfs_create_file("ext_cost", 0644, debugfs_sched, NULL, &scx_cost_fops);
++#endif
+ 
+ 	sched_domains_mutex_lock();
+ 	update_sched_domain_debugfs();
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index a9f33e2b1..892cdbd7d 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -163,6 +163,10 @@ static DEFINE_PER_CPU(struct scx_tid_alloc, scx_tid_alloc);
+  */
+ static DEFINE_PER_CPU(struct task_struct *, direct_dispatch_task);
+ 
++/* scx-rpc-cost (Aegis Phase 42): see ext.h */
++u32 scx_fast_path;
++DEFINE_PER_CPU(struct scx_cost, scx_cost);
++
+ static const struct rhashtable_params dsq_hash_params = {
+ 	.key_len		= sizeof_field(struct scx_dispatch_q, id),
+ 	.key_offset		= offsetof(struct scx_dispatch_q, id),
+diff --git a/kernel/sched/ext/ext.h b/kernel/sched/ext/ext.h
+index 0b7fc46ae..f5cd24fee 100644
+--- a/kernel/sched/ext/ext.h
++++ b/kernel/sched/ext/ext.h
+@@ -22,6 +22,81 @@ bool task_should_scx(int policy);
+ bool scx_allow_ttwu_queue(const struct task_struct *p);
+ void init_sched_ext_class(void);
+ 
++/*
++ * scx-rpc-cost (Aegis Phase 42, VM prototype): runtime bitmask of sched_ext mechanism
++ * changes, /sys/kernel/debug/sched/ext_fast_path. 0 = upstream behaviour.
++ */
++extern u32 scx_fast_path;
++
++/*
++ * Bit 31 of scx_fast_path: per-CPU cost accounting of the class hooks on the wakeup and
++ * context-switch paths (local_clock() before/after), read in
++ * /sys/kernel/debug/sched/ext_cost. Measurement aid only: the clock reads perturb what
++ * they measure (two pvclock reads per probe in a KVM guest).
++ */
++#include <linux/sched/clock.h>
++#define SCX_FP_COST	(1U << 31)
++enum scx_cost_id {
++	SCXC_TTWU_F, SCXC_TTWU_X,	/* try_to_wake_up() of a fair / ext task (waker side) */
++	SCXC_SEL_F, SCXC_SEL_X,		/* ->select_task_rq() */
++	SCXC_ENQ_F, SCXC_ENQ_X,		/* enqueue_task() */
++	SCXC_DEQ_F, SCXC_DEQ_X,		/* dequeue_task() */
++	SCXC_PEND,			/* sched_ttwu_pending() (wakelist, wakee CPU side) */
++	SCXC_PICK,			/* pick_next_task(): SCXC_PICK + 3 * prev class + next class */
++	/* inside __pick_next_task(), slow path (scx enabled): */
++	SCXC_PB_BAL = SCXC_PICK + 9,	/* prev_balance() */
++	SCXC_PB_ABOVE,			/* ->pick_task() of the classes above ext (stop, dl, rt, fair) */
++	SCXC_PB_EXT,			/* pick_task_scx() */
++	SCXC_PB_IDLE,			/* pick_task_idle() */
++	SCXC_PB_PUTSET,			/* put_prev_set_next_task() */
++	SCXC_FF_PICK,			/* fair fast path (scx disabled): pick_task_fair() + idle */
++	SCXC_FF_PUTSET,			/* fair fast path: put_prev_set_next_task() */
++	SCXC_XF_PICK,			/* ext fast path (SCX_FP_PICK): the picks */
++	SCXC_XF_PUTSET,			/* ext fast path: put_prev_set_next_task() */
++	SCXC_NR,
++};
++
++/*
++ * Bit 0 of scx_fast_path (SCX_FP_PICK): when every task queued on the rq is an ext task
++ * and prev is an ext task or the idle task, pick from the ext class directly (as
++ * __pick_next_task() already does for the fair class when only fair tasks are queued)
++ * instead of walking prev_balance() and the stop, dl, rt and fair ->pick_task() first.
++ */
++#define SCX_FP_PICK	(1U << 0)
++
++/*
++ * Bit 1 (SCX_FP_IDLE): update_builtin_idle() writes the shared idle cpumasks only when the
++ * CPU's bit (or its SMT siblings' bits) actually changes. Upstream always does an atomic
++ * set/clear, and on SMT an unconditional or/andnot of the whole sibling mask: on a wakeup
++ * the bit was already cleared by the select_cpu claim, so the busy transition rewrites a
++ * cache line every CPU is writing.
++ */
++#define SCX_FP_IDLE	(1U << 1)
++struct scx_cost {
++	u64 ns[SCXC_NR];
++	u64 n[SCXC_NR];
++};
++DECLARE_PER_CPU(struct scx_cost, scx_cost);
++
++static __always_inline u64 scx_cost_t0(void)
++{
++	return unlikely(READ_ONCE(scx_fast_path) & SCX_FP_COST) ? local_clock() : 0;
++}
++
++static __always_inline void scx_cost_add(int id, u64 t0)
++{
++	if (unlikely(t0)) {
++		this_cpu_add(scx_cost.ns[id], local_clock() - t0);
++		this_cpu_inc(scx_cost.n[id]);
++	}
++}
++
++/* 0 fair, 1 ext, 2 anything else (idle, rt, ...) */
++static __always_inline int scx_cost_cls(const struct sched_class *c)
++{
++	return c == &fair_sched_class ? 0 : c == &ext_sched_class ? 1 : 2;
++}
++
+ static inline u32 scx_cpuperf_target(s32 cpu)
+ {
+ 	if (scx_enabled())
+diff --git a/kernel/sched/ext/idle.c b/kernel/sched/ext/idle.c
+index fff48c164..f0ac36cab 100644
+--- a/kernel/sched/ext/idle.c
++++ b/kernel/sched/ext/idle.c
+@@ -712,6 +712,26 @@ static void update_builtin_idle(int cpu, bool idle)
+ 	int node = scx_cpu_node_if_enabled(cpu);
+ 	struct cpumask *idle_cpus = idle_cpumask(node)->cpu;
+ 
++	if (READ_ONCE(scx_fast_path) & SCX_FP_IDLE) {
++		/* scx-rpc-cost: write the shared masks only on an actual change */
++		if (cpumask_test_cpu(cpu, idle_cpus) != idle)
++			assign_cpu(cpu, idle_cpus, idle);
++
++		if (sched_smt_active()) {
++			const struct cpumask *smt = cpu_smt_mask(cpu);
++			struct cpumask *idle_smts = idle_cpumask(node)->smt;
++
++			if (idle) {
++				if (cpumask_subset(smt, idle_cpus) &&
++				    !cpumask_subset(smt, idle_smts))
++					cpumask_or(idle_smts, idle_smts, smt);
++			} else if (cpumask_intersects(smt, idle_smts)) {
++				cpumask_andnot(idle_smts, idle_smts, smt);
++			}
++		}
++		return;
++	}
++
+ 	assign_cpu(cpu, idle_cpus, idle);
+ 
+ 	if (sched_smt_active()) {
+diff --git a/tools/sched_ext/Makefile b/tools/sched_ext/Makefile
+index 21554f089..c14466ac2 100644
+--- a/tools/sched_ext/Makefile
++++ b/tools/sched_ext/Makefile
+@@ -191,7 +191,7 @@ $(INCLUDE_DIR)/%.bpf.skel.h: $(SCXOBJ_DIR)/%.bpf.o $(INCLUDE_DIR)/vmlinux.h $(BP
+ 
+ SCX_COMMON_DEPS := include/scx/common.h include/scx/user_exit_info.h | $(BINDIR)
+ 
+-c-sched-targets = scx_simple scx_cpu0 scx_qmap scx_central scx_flatcg scx_userland scx_pair scx_sdt
++c-sched-targets = scx_simple scx_null scx_nullsel scx_cpu0 scx_qmap scx_central scx_flatcg scx_userland scx_pair scx_sdt
+ 
+ $(addprefix $(BINDIR)/,$(c-sched-targets)): \
+ 	$(BINDIR)/%: \
+diff --git a/tools/sched_ext/scx_null.bpf.c b/tools/sched_ext/scx_null.bpf.c
+new file mode 100644
+index 000000000..bf73c2178
+--- /dev/null
++++ b/tools/sched_ext/scx_null.bpf.c
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_null: a sched_ext scheduler with no scheduling callback at all (Aegis Phase 42).
++ *
++ * Every decision is the kernel's built-in default: ops.select_cpu() absent ->
++ * scx_select_cpu_dfl() and direct dispatch to the local DSQ when an idle CPU is found;
++ * ops.enqueue() absent -> the global DSQ; ops.dispatch() absent -> the global DSQ is
++ * consumed. No BPF program runs on any scheduling event, so the cost measured with it is
++ * the sched_ext mechanism alone. Only ops.exit() exists, to report the exit reason.
++ */
++#include <scx/common.bpf.h>
++
++char _license[] SEC("license") = "GPL";
++
++UEI_DEFINE(uei);
++
++void BPF_STRUCT_OPS(null_exit, struct scx_exit_info *ei)
++{
++	UEI_RECORD(uei, ei);
++}
++
++SCX_OPS_DEFINE(null_ops,
++	       .exit			= (void *)null_exit,
++	       .name			= "null");
+diff --git a/tools/sched_ext/scx_null.c b/tools/sched_ext/scx_null.c
+new file mode 100644
+index 000000000..b7bfe7dce
+--- /dev/null
++++ b/tools/sched_ext/scx_null.c
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_null loader (Aegis Phase 42): see scx_null.bpf.c.
++ */
++#include <stdio.h>
++#include <unistd.h>
++#include <signal.h>
++#include <libgen.h>
++#include <bpf/bpf.h>
++#include <scx/common.h>
++#include "scx_null.bpf.skel.h"
++
++const char help_fmt[] =
++"A sched_ext scheduler with no scheduling callback (kernel defaults only).\n"
++"\n"
++"Usage: %s [-p] [-q] [-v]\n"
++"\n"
++"  -p            SCX_OPS_SWITCH_PARTIAL: only SCHED_EXT tasks\n"
++"  -q            SCX_OPS_ALLOW_QUEUED_WAKEUP: allow the ttwu wakelist\n"
++"  -v            Print libbpf debug messages\n"
++"  -h            Display this help and exit\n";
++
++static bool verbose;
++static volatile int exit_req;
++
++static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
++{
++	if (level == LIBBPF_DEBUG && !verbose)
++		return 0;
++	return vfprintf(stderr, format, args);
++}
++
++static void sigint_handler(int sig)
++{
++	exit_req = 1;
++}
++
++int main(int argc, char **argv)
++{
++	struct scx_null *skel;
++	struct bpf_link *link;
++	__u32 opt;
++	__u64 ecode;
++
++	libbpf_set_print(libbpf_print_fn);
++	signal(SIGINT, sigint_handler);
++	signal(SIGTERM, sigint_handler);
++restart:
++	optind = 1;
++	skel = SCX_OPS_OPEN(null_ops, scx_null);
++
++	while ((opt = getopt(argc, argv, "pqvh")) != -1) {
++		switch (opt) {
++		case 'p':
++			skel->struct_ops.null_ops->flags |= SCX_OPS_SWITCH_PARTIAL;
++			break;
++		case 'q':
++			skel->struct_ops.null_ops->flags |= SCX_OPS_ALLOW_QUEUED_WAKEUP;
++			break;
++		case 'v':
++			verbose = true;
++			break;
++		default:
++			fprintf(stderr, help_fmt, basename(argv[0]));
++			return opt != 'h';
++		}
++	}
++
++	SCX_OPS_LOAD(skel, null_ops, scx_null, uei);
++	link = SCX_OPS_ATTACH(skel, null_ops, scx_null);
++
++	while (!exit_req && !UEI_EXITED(skel, uei))
++		sleep(1);
++
++	bpf_link__destroy(link);
++	ecode = UEI_REPORT(skel, uei);
++	scx_null__destroy(skel);
++
++	if (UEI_ECODE_RESTART(ecode))
++		goto restart;
++	return 0;
++}
+diff --git a/tools/sched_ext/scx_nullsel.bpf.c b/tools/sched_ext/scx_nullsel.bpf.c
+new file mode 100644
+index 000000000..eeb794d44
+--- /dev/null
++++ b/tools/sched_ext/scx_nullsel.bpf.c
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_nullsel (Aegis Phase 42): scx_null plus one callback, ops.select_cpu(), which calls
++ * the built-in scx_bpf_select_cpu_dfl() with SCX_WAKE_SYNC stripped and inserts into the
++ * local DSQ when an idle CPU was claimed. Without the strip, the built-in default places a
++ * sync wakee on the waker's CPU, behind a waker that keeps running (request/response
++ * servers), which measures a placement choice rather than the mechanism. Every other
++ * decision is the kernel default (global DSQ).
++ */
++#include <scx/common.bpf.h>
++
++char _license[] SEC("license") = "GPL";
++
++UEI_DEFINE(uei);
++
++s32 BPF_STRUCT_OPS(nullsel_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
++{
++	bool is_idle = false;
++	s32 cpu;
++
++	cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags & ~SCX_WAKE_SYNC, &is_idle);
++	if (is_idle)
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
++	return cpu;
++}
++
++void BPF_STRUCT_OPS(nullsel_exit, struct scx_exit_info *ei)
++{
++	UEI_RECORD(uei, ei);
++}
++
++SCX_OPS_DEFINE(nullsel_ops,
++	       .select_cpu		= (void *)nullsel_select_cpu,
++	       .exit			= (void *)nullsel_exit,
++	       .name			= "nullsel");
+diff --git a/tools/sched_ext/scx_nullsel.c b/tools/sched_ext/scx_nullsel.c
+new file mode 100644
+index 000000000..096a5708d
+--- /dev/null
++++ b/tools/sched_ext/scx_nullsel.c
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_nullsel loader (Aegis Phase 42): see scx_nullsel.bpf.c.
++ */
++#include <stdio.h>
++#include <unistd.h>
++#include <signal.h>
++#include <libgen.h>
++#include <bpf/bpf.h>
++#include <scx/common.h>
++#include "scx_nullsel.bpf.skel.h"
++
++const char help_fmt[] =
++"scx_null plus a select_cpu() that strips SCX_WAKE_SYNC.\n"
++"\n"
++"Usage: %s [-p] [-q] [-v]\n"
++"\n"
++"  -p            SCX_OPS_SWITCH_PARTIAL: only SCHED_EXT tasks\n"
++"  -q            SCX_OPS_ALLOW_QUEUED_WAKEUP: allow the ttwu wakelist\n"
++"  -v            Print libbpf debug messages\n"
++"  -h            Display this help and exit\n";
++
++static bool verbose;
++static volatile int exit_req;
++
++static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
++{
++	if (level == LIBBPF_DEBUG && !verbose)
++		return 0;
++	return vfprintf(stderr, format, args);
++}
++
++static void sigint_handler(int sig)
++{
++	exit_req = 1;
++}
++
++int main(int argc, char **argv)
++{
++	struct scx_nullsel *skel;
++	struct bpf_link *link;
++	__u32 opt;
++	__u64 ecode;
++
++	libbpf_set_print(libbpf_print_fn);
++	signal(SIGINT, sigint_handler);
++	signal(SIGTERM, sigint_handler);
++restart:
++	optind = 1;
++	skel = SCX_OPS_OPEN(nullsel_ops, scx_nullsel);
++
++	while ((opt = getopt(argc, argv, "pqvh")) != -1) {
++		switch (opt) {
++		case 'p':
++			skel->struct_ops.nullsel_ops->flags |= SCX_OPS_SWITCH_PARTIAL;
++			break;
++		case 'q':
++			skel->struct_ops.nullsel_ops->flags |= SCX_OPS_ALLOW_QUEUED_WAKEUP;
++			break;
++		case 'v':
++			verbose = true;
++			break;
++		default:
++			fprintf(stderr, help_fmt, basename(argv[0]));
++			return opt != 'h';
++		}
++	}
++
++	SCX_OPS_LOAD(skel, nullsel_ops, scx_nullsel, uei);
++	link = SCX_OPS_ATTACH(skel, nullsel_ops, scx_nullsel);
++
++	while (!exit_req && !UEI_EXITED(skel, uei))
++		sleep(1);
++
++	bpf_link__destroy(link);
++	ecode = UEI_REPORT(skel, uei);
++	scx_nullsel__destroy(skel);
++
++	if (UEI_ECODE_RESTART(ecode))
++		goto restart;
++	return 0;
++}

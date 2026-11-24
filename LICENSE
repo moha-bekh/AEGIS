@@ -1,0 +1,19 @@
+This project is licensed under either the MIT license (LICENSE-MIT) or the
+Apache License, Version 2.0 (LICENSE-APACHE), at your option.
+
+Unless a file states otherwise, this applies to original code, documentation
+and assets. Third-party material retains its own license and notices.
+
+Exceptions:
+- scheduler/bpf/aegis.bpf.c is derived from the Linux kernel's
+  tools/sched_ext/scx_simple.bpf.c and is licensed under the GNU General Public
+  License, version 2 only (GPL-2.0-only, LICENSES/GPL-2.0-only.txt).
+- scheduler/bpf/include/scx/ are copies of the sched_ext headers of the Linux
+  kernel (Meta Platforms, Inc.) and keep their own SPDX identifiers.
+- The other eBPF and C sources in scheduler/bpf/ and analysis/tools/, and the C
+  header that analysis/src/learn.rs generates, are licensed under either the
+  MIT license or GPL-2.0 (MIT OR GPL-2.0), at your option. The programs loaded
+  into the kernel declare a GPL-compatible license, which the sched_ext
+  functions require.
+- Kernel patches (vm/**/*.patch, vm/results/**/kernel.patch) modify the Linux
+  kernel and are licensed under GPL-2.0-only.

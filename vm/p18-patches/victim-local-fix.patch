@@ -1,0 +1,18 @@
+--- a/scheduler/bpf/aegis.bpf.c	2026-11-15 07:17:21.722388141 +0100
++++ b/scheduler/bpf/aegis.bpf.c	2026-11-15 09:46:42.071015475 +0100
+@@ -656,7 +656,14 @@
+ 		if (mine)
+ 			cc->victim_pid = 0;
+ 
+-		if (mine && p->pid && bpf_get_smp_processor_id() == cpu) {
++		/*
++		 * Phase 18 fix candidate: a victim re-queued locally gets a fresh slice; when every
++		 * CPU is preempted more often than once per slice, local DSQs never drain, dispatch()
++		 * is never called and the shared DSQs starve (watchdog stall). Only keep the victim
++		 * local when nothing waits in the shared DSQs this CPU serves.
++		 */
++		if (mine && p->pid && bpf_get_smp_processor_id() == cpu &&
++		    !scx_bpf_dsq_nr_queued(batch_dsq_of(cpu)) && !scx_bpf_dsq_nr_queued(LAT_DSQ)) {
+ 			migration_mark(p, MIG_PATH_VICTIM);
+ 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, enq_flags);
+ 			cnt_inc(AEGIS_CNT_VICTIM_LOCAL);

@@ -1,0 +1,18 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# Repeats of the rt lot (default servers): is a ~1 s wait behind a FIFO CPU more frequent
+# under Aegis than under EEVDF? (decision on --cpu-release, docs/phase-20b-vm.md)
+eevdf-rt-950-r1 partial eevdf rt950-pin 20
+p10-sw-rt-950-r1 switchall p10 rt950-pin 20
+p10-part-rt-950-r1 partial p10 rt950-pin 20
+eevdf-rt-950-r2 partial eevdf rt950-pin 20
+p10-sw-rt-950-r2 switchall p10 rt950-pin 20
+p10-part-rt-950-r2 partial p10 rt950-pin 20
+eevdf-rt-950-r3 partial eevdf rt950-pin 20
+p10-sw-rt-950-r3 switchall p10 rt950-pin 20
+p10-part-rt-950-r3 partial p10 rt950-pin 20
+eevdf-rt-dflt-r1 partial eevdf rtdflt-pin 20
+p10-sw-rt-dflt-r1 switchall p10 rtdflt-pin 20
+eevdf-rt-dflt-r2 partial eevdf rtdflt-pin 20
+p10-sw-rt-dflt-r2 switchall p10 rtdflt-pin 20
+eevdf-rt-dflt-r3 partial eevdf rtdflt-pin 20
+p10-sw-rt-dflt-r3 switchall p10 rtdflt-pin 20

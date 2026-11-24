@@ -1,0 +1,149 @@
+--- a/scheduler/bpf/aegis.bpf.c	2026-11-15 07:17:21.722388141 +0100
++++ b/scheduler/bpf/aegis.bpf.c	2026-11-15 07:27:55.981413866 +0100
+@@ -36,6 +36,7 @@
+ const volatile bool migration_stats;	/* optional per-path migration attribution */
+ const volatile bool local_dispatch;	/* bounded preference for the previous CPU */
+ const volatile bool feat_wake_group;	/* Phase 13: wake-graph groups (docs/phase-13.md) */
++const volatile bool feat_local_yield;	/* Phase 13d: cpu_bound yields at start if local DSQ waits */
+ const volatile bool feat_local_timer;	/* Phase 13c: the LAT timer also watches local DSQs */
+ const volatile bool feat_tick_local;	/* Phase 13b: E also covers waiters in the local DSQ */
+ const volatile bool local_dispatch_batch;	/* Phase 12 A: same preference, BATCH only */
+@@ -1152,6 +1153,19 @@
+ 			c->reserved = 0;
+ 			c->victim_pid = 0;	/* the victim's enqueue (put_prev) came before */
+ 		}
++		/*
++		 * Phase 13d (--local-yield, rpc): two simultaneous wakeups can pick the same idle CPU
++		 * (select_cpu) and land in its local DSQ in either order; when the cpu_bound server
++		 * starts first, the client waits for its 20 ms slice. A non-latency task that starts
++		 * while the local DSQ has waiters yields at once (slice 0 + self preempt kick, deferred
++		 * through irq_work); it goes back through enqueue to the shared DSQ.
++		 */
++		if (feat_local_yield && !lat_class(task_cls(p)) &&
++		    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) > 0) {
++			scx_bpf_task_set_slice(p, 0);
++			scx_bpf_kick_cpu(bpf_get_smp_processor_id(), SCX_KICK_PREEMPT);
++			cnt_inc(AEGIS_CNT_LOCAL_YIELD);
++		}
+ 	}
+ 	if (fifo_sched)
+ 		return;
+--- a/scheduler/bpf/intf.h	2026-11-15 07:17:21.722780390 +0100
++++ b/scheduler/bpf/intf.h	2026-11-15 07:27:55.983871574 +0100
+@@ -67,6 +67,7 @@
+ 	AEGIS_CNT_AT_WAKE_SLOW,		/* ... of which waited more than at_slow_ns (tail proxy) */
+ 	AEGIS_CNT_AT_RUN_BATCH_NS,	/* autotune signals: CPU time charged to cpu_bound tasks (ns) */
+ 	AEGIS_CNT_AT_MIGRATE,		/* autotune signals: task started on another CPU than its last one */
++	AEGIS_CNT_LOCAL_YIELD,		/* local-yield: non-latency task yielded at start to a local waiter */
+ 	AEGIS_NR_COUNTERS,
+ };
+ 
+--- a/scheduler/userspace/src/config.rs	2026-11-15 07:24:34.152005547 +0100
++++ b/scheduler/userspace/src/config.rs	2026-11-15 07:27:55.981621950 +0100
+@@ -58,6 +58,8 @@
+     pub tick_local: bool,
+     /// Phase 13c: the LAT timer also kicks CPUs whose local DSQ waits behind a cpu_bound task.
+     pub local_timer: bool,
++    /// Phase 13d: a non-latency task that starts while the local DSQ waits yields at once.
++    pub local_yield: bool,
+     /// Phase 12 A: the same bounded locality preference, applied to BATCH only.
+     pub local_dispatch_batch: bool,
+     /// Phase 12 B: one BATCH DSQ per LLC, bounded work stealing across LLCs.
+@@ -172,6 +174,7 @@
+             wake_group: false,
+             tick_local: false,
+             local_timer: false,
++            local_yield: false,
+             local_dispatch_batch: false,
+             llc_batch: false,
+             switch_all: false,
+@@ -208,6 +211,10 @@
+             "--local-timer needs the adaptive policy and a non-zero --lat-timer-us"
+         );
+         ensure!(
++            !self.local_yield || (self.policy == "adaptive" && self.classify),
++            "--local-yield needs the adaptive policy"
++        );
++        ensure!(
+             !self.migration_stats || self.classify,
+             "--migration-stats requires classification"
+         );
+--- a/scheduler/userspace/src/loader.rs	2026-11-15 09:46:20.147671318 +0100
++++ b/scheduler/userspace/src/loader.rs	2026-11-15 09:46:51.036205424 +0100
+@@ -186,6 +186,7 @@
+     rodata.feat_wake_group = cfg.wake_group;
+     rodata.feat_tick_local = cfg.tick_local;
+     rodata.feat_local_timer = cfg.local_timer;
++    rodata.feat_local_yield = cfg.local_yield;
+     rodata.victim_order = match cfg.victim_order.as_str() {
+         "here" => 1,
+         "locality" => 2,
+@@ -561,9 +562,9 @@
+     let mut last_tick = Instant::now();
+     let mut last_rates: Option<Rates> = None;
+     // Phase 18: progress guard (pure detection in progress.rs) and stats-loop timing.
+-    let mut guard = cfg.progress_guard.then(|| {
+-        crate::progress::Guard::new(crate::progress::Params::new(cfg.progress_guard_window))
+-    });
++    let mut guard = cfg
++        .progress_guard
++        .then(|| crate::progress::Guard::new(crate::progress::Params::new(cfg.progress_guard_window)));
+     let mut guard_trip: Option<crate::progress::Trip> = None;
+     let mut timing = LoopTiming::default();
+     let stop_reason;
+@@ -798,12 +799,9 @@
+     let exit = read_exit(&skel, &kbtf);
+     let cen = census(Path::new("/proc"));
+     let elapsed = t0.elapsed().as_secs_f64();
+-    // Phase 18: a CPU can go offline during the run (hotplug ejects the scheduler): bound the
+-    // capacity with the larger of the start and end online counts.
+     let nr_cpus = std::thread::available_parallelism()
+         .map(|n| n.get() as u64)
+-        .unwrap_or(1)
+-        .max(nr_cpus_online);
++        .unwrap_or(1);
+     let inv = invariants(&final_counters, nr_cpus, elapsed);
+     runfiles::write_stats(
+         run_dir,
+--- a/scheduler/userspace/src/main.rs	2026-11-15 08:48:31.416084870 +0100
++++ b/scheduler/userspace/src/main.rs	2026-11-15 07:27:55.981809622 +0100
+@@ -32,12 +32,12 @@
+     include!(concat!(env!("OUT_DIR"), "/observe.skel.rs"));
+ }
+ mod autotune;
++mod progress;
+ mod btf;
+ mod config;
+ mod counters;
+ mod loader;
+ mod observe;
+-mod progress;
+ mod runfiles;
+ #[allow(non_snake_case)]
+ mod scx_enums {
+@@ -166,6 +166,9 @@
+         /// Phase 13c: the LAT timer also kicks CPUs whose local DSQ waits behind a cpu_bound task.
+         #[arg(long)]
+         local_timer: bool,
++        /// Phase 13d: a non-latency task that starts while the local DSQ waits yields at once.
++        #[arg(long)]
++        local_yield: bool,
+         /// Phase 12 A: --local-dispatch restricted to BATCH (LAT stays strictly ordered).
+         #[arg(long)]
+         local_dispatch_batch: bool,
+@@ -307,6 +310,7 @@
+             wake_group,
+             tick_local,
+             local_timer,
++            local_yield,
+             local_dispatch_batch,
+             llc_batch,
+             switch_all,
+@@ -354,6 +358,7 @@
+                 wake_group,
+                 tick_local,
+                 local_timer,
++                local_yield,
+                 local_dispatch_batch,
+                 llc_batch,
+                 switch_all,

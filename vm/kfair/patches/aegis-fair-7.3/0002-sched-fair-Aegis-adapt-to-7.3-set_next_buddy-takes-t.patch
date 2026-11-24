@@ -1,0 +1,34 @@
+From 846f976388e854f3328f327a9d7af229a56cb36f Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:23:11 +0100
+Subject: [PATCH 2/6] sched/fair: Aegis: adapt to 7.3 (set_next_buddy takes the
+ cfs_rq, flat hierarchy)
+
+---
+ kernel/sched/fair.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index fb47333d5..b4da1710c 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -10402,7 +10402,7 @@ static bool aegis_wakeup_preempt(struct task_struct *curr, struct task_struct *p
+ 		aegis_stat_inc(AEGIS_ST_INELIGIBLE);
+ 		return false;
+ 	}
+-	set_next_buddy(&p->se);
++	set_next_buddy(&task_rq(p)->cfs, &p->se);
+ 	aegis_stat_inc(AEGIS_ST_PREEMPT);
+ 	return true;
+ }
+@@ -10649,7 +10649,6 @@ static void aegis_preempt_pending(struct task_struct *curr, struct task_struct *
+ 
+ 	if (!sched_feat(AEGIS_PREEMPT) && !sched_feat(AEGIS_KTHREAD))
+ 		return;
+-	find_matching_se(&se, &pse);
+ 	if (se_is_idle(se) != se_is_idle(pse))
+ 		return;
+ 	update_curr(cfs_rq_of(se));
+-- 
+2.56.1
+

@@ -1,0 +1,12 @@
+/target/
+/third_party/
+*.o
+*.skel.h
+vmlinux.h
+/.locks/
+benchmarks/results/20261115T061925Z-phase15-capture/raw/*.taskwin.jsonl
+__pycache__/
+*.pyc
+# pyrogenesis profiler dumps (written to its cwd), tens of MB
+benchmarks/results/**/profile2.jsonp
+benchmarks/results/**/profile.txt

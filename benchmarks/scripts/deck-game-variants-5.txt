@@ -1,0 +1,5 @@
+# In-game DECK-01 candidates (deck-game-power.sh --variants).
+eevdf
+p10
+sibguard    --sibling-guard
+gfx         --gpu-fg-gfx

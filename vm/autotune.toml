@@ -1,0 +1,25 @@
+# Aegis Phase 14 (--autotune) in VMs: phased workload sequence, P10 vs fixed alternative vs
+# autotune hill/bandit, partial mode only (docs/phase-14.md). Run with vm/run-autotune.sh
+# (through devlock).
+
+[defaults]
+memory = "2G"
+cpus = 8
+timeout = "120m"
+
+[[target]]
+name = "arch-c8"
+image = "arch"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+cpus = 4
+
+[run]
+setup = "sh ./guest-setup.sh"
+command = "sh ./autotune-guest.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

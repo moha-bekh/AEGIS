@@ -1,0 +1,15 @@
+# Native arm64 build (vm/arm64/guest-build.sh): DEVLOCK_AGENT=<name> scripts/devlock.sh build -- vm/arm64/build.sh
+[defaults]
+memory = "6G"
+cpus = 8
+timeout = "150m"
+
+[[target]]
+name = "fedora-aarch64-build"
+image = "fedora-latest-aarch64"
+
+[run]
+command = "sh ./vm/arm64/guest-build.sh"
+as_user = "root"
+exclude = [".git", "target", "vm/build", "vm/results", "benchmarks/results", "third_party", ".distroproof", "out", "site"]
+collect = ["out"]

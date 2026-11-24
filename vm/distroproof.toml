@@ -1,0 +1,87 @@
+# Aegis VM matrix (docs/vm-matrix.md): each distro's own kernel, switch-all allowed (disposable VM),
+# CPU-count variants. Build the static binaries first, then run through devlock:
+#
+#   DEVLOCK_AGENT=<name> scripts/devlock.sh build -- vm/build-portable.sh
+#   DEVLOCK_AGENT=<name> scripts/devlock.sh build -- vm/run-matrix.sh
+#
+# Target names: <distro>-c<vCPUs>. ubuntu-24.04 (kernel 6.8, before sched_ext) is the negative control.
+
+[defaults]
+memory = "2G"
+cpus = 4
+timeout = "25m"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+
+[[target]]
+name = "debian-sid-c4"
+image = "debian-sid"
+
+[[target]]
+name = "debian-13-c4"
+image = "debian-13"
+
+[[target]]
+name = "fedora-latest-c4"
+image = "fedora-latest"
+
+[[target]]
+name = "fedora-previous-c4"
+image = "fedora-previous"
+
+[[target]]
+name = "gentoo-c4"
+image = "gentoo"
+
+[[target]]
+name = "alpine-c4"
+image = "alpine"
+
+[[target]]
+name = "nixos-c4"
+image = "nixos"
+
+[[target]]
+name = "ubuntu-24.04-c4"
+image = "ubuntu-24.04"
+
+# CPU-count variants (2, 8, 16; 4 is above)
+[[target]]
+name = "arch-c2"
+image = "arch"
+cpus = 2
+
+[[target]]
+name = "debian-sid-c2"
+image = "debian-sid"
+cpus = 2
+
+[[target]]
+name = "arch-c8"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "debian-sid-c8"
+image = "debian-sid"
+cpus = 8
+
+[[target]]
+name = "arch-c16"
+image = "arch"
+cpus = 16
+
+[[target]]
+name = "debian-sid-c16"
+image = "debian-sid"
+cpus = 16
+
+[run]
+setup = "sh ./guest-setup.sh"
+command = "sh ./guest-run.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

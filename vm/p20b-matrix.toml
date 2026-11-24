@@ -1,0 +1,27 @@
+# Aegis Phase 20b (conformance audit, root part) VM targets: vm/p20b-run.sh (through devlock).
+# "<distro>-c<N>-l<S>": N vCPUs in S LLCs (sockets), see vm/p18-qemu.sh. One VM at a time.
+
+[defaults]
+memory = "4G"
+cpus = 4
+timeout = "60m"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+
+[[target]]
+name = "arch-c8-l2"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "fedora-previous-c4"
+image = "fedora-previous"
+
+[run]
+command = "sh ./p20b-guest.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

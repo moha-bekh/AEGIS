@@ -1,0 +1,8 @@
+# Phase 32 E1: one mechanism removed at a time from the binary default (p10 + ADR 0015-0024).
+eevdf
+p10
+nolat   --lat-timer-us 0
+notick  --no-tick-bound
+nopre   --no-preempt
+qw      --queued-wakeup
+pack12  --pack 12

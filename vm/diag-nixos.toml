@@ -1,0 +1,20 @@
+# NixOS 6.12 S2 diagnosis (docs/nixos-6.12.md): nixos (6.12.63) and arch (7.2.11, control).
+#   DEVLOCK_AGENT=<name> scripts/devlock.sh build -- sh -c 'cd vm && distroproof up --no-tui -f diag-nixos.toml --jobs 2'
+[defaults]
+memory = "2G"
+cpus = 4
+timeout = "25m"
+
+[[target]]
+name = "nixos-c4"
+image = "nixos"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+
+[run]
+command = "sh ./diag-nixos.sh"
+as_user = "root"
+exclude = [".git", "build/target", "results", ".distroproof", "out", "diag-out"]
+collect = ["diag-out"]

@@ -1,0 +1,16 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+eevdf-rt-dflt partial eevdf rtdflt-pin 20
+p10-part-rt-dflt partial p10 rtdflt-pin 20
+p10-sw-rt-dflt switchall p10 rtdflt-pin 20
+eevdf-rt-950 partial eevdf rt950-pin 20
+p10-part-rt-950 partial p10 rt950-pin 20
+p10-sw-rt-950 switchall p10 rt950-pin 20
+eevdf-rt-inf partial eevdf rtinf-pin 20
+p10-part-rt-inf partial p10 rtinf-pin 20
+p10-sw-rt-inf switchall p10 rtinf-pin 20
+eevdf-rt-nosrv partial eevdf rtinf-nosrv-pin 20
+p10-part-rt-nosrv partial p10 rtinf-nosrv-pin 20
+p10-sw-rt-nosrv switchall p10 rtinf-nosrv-pin 20
+eevdf-rt-unpinned partial eevdf rtinf 20
+p10-part-rt-unpinned partial p10 rtinf 20
+p10-sw-rt-unpinned switchall p10 rtinf 20

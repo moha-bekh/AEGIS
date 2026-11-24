@@ -1,0 +1,8 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# Phase 31: C1d after bounding the local BATCH pick by the head's vtime (docs/phase-31.md 8).
+eevdf-conform-a partial eevdf conform 0
+p10-sw-conform-a switchall p10 conform 0
+nwl-sw-conform-a switchall p10+nwl conform 0
+p10-part-conform-a partial p10 conform 0
+p10-sw-conform-b switchall p10 conform 0
+nwl-sw-conform-b switchall p10+nwl conform 0

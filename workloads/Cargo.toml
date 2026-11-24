@@ -1,0 +1,26 @@
+[package]
+name = "aegis-workloads"
+version = "0.1.0"
+description = "Controlled, unprivileged workloads and probes for Aegis experiments"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "wakeup-probe"
+path = "src/bin/wakeup_probe.rs"
+
+[[bin]]
+name = "synth-load"
+path = "src/bin/synth_load.rs"
+
+[[bin]]
+name = "procstat-sampler"
+path = "src/bin/procstat_sampler.rs"
+
+[[bin]]
+name = "scale-load"
+path = "src/bin/scale_load.rs"

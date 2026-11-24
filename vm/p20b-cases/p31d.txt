@@ -1,0 +1,4 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# Phase 31: C1d mismatch diagnostics (docs/phase-31.md 9).
+p10-sw-conform-a switchall p10 conform 0
+p10-part-conform-a partial p10 conform 0

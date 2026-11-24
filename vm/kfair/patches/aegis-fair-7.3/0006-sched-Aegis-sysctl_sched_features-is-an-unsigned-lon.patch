@@ -1,0 +1,54 @@
+From c1099f77bd256134413cefbc89d13ca880c3b10e Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:08:40 +0100
+Subject: [PATCH 6/6] sched: Aegis: sysctl_sched_features is an unsigned long
+ (the AEGIS_* features take the count past 32)
+
+With CONFIG_SCHED_AEGIS_DEFAULT the initializer had bits above 31 and core.c failed to build
+(-Werror=overflow). Without it, the static keys still carried every feature, but the bits above
+31 were lost in sysctl_sched_features (the features file and builds without jump labels).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/sched/core.c  | 2 +-
+ kernel/sched/sched.h | 5 ++++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 333fed54c..09010323f 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -168,7 +168,7 @@ __setup("sched_proxy_exec", setup_proxy_exec);
+  */
+ #define SCHED_FEAT(name, enabled)	\
+ 	(1UL << __SCHED_FEAT_##name) * enabled |
+-__read_mostly unsigned int sysctl_sched_features =
++__read_mostly unsigned long sysctl_sched_features =
+ #include "features.h"
+ 	0;
+ #undef SCHED_FEAT
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index fb6ba88ce..6f446312e 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2436,13 +2436,16 @@ enum {
+ 	__SCHED_FEAT_NR,
+ };
+ 
++/* the Aegis features take the count past 32: sysctl_sched_features is an unsigned long */
++static_assert(__SCHED_FEAT_NR <= BITS_PER_LONG);
++
+ #undef SCHED_FEAT
+ 
+ /*
+  * To support run-time toggling of sched features, all the translation units
+  * (but core.c) reference the sysctl_sched_features defined in core.c.
+  */
+-extern __read_mostly unsigned int sysctl_sched_features;
++extern __read_mostly unsigned long sysctl_sched_features;
+ 
+ #ifdef CONFIG_JUMP_LABEL
+ 
+-- 
+2.56.1
+

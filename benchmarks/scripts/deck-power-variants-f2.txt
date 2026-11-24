@@ -1,0 +1,6 @@
+# Short list for the F2 follow-up (deck-power.sh --only F2).
+eevdf
+p10
+nopre   --no-preempt
+pack0   --pack 0
+pack4   --pack 4

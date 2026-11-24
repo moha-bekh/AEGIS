@@ -1,0 +1,218 @@
+From 9e29def4c18cee257b3c813445fa98652763b6f4 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:23:28 +0100
+Subject: [PATCH 3/6] sched/fair: Aegis: port ADR 0026, 0030, 0035, 0036
+ (AEGIS_PREEMPT_UNKNOWN, AEGIS_PREEMPT_MIXED, AEGIS_CHURN, AEGIS_LATCAP)
+
+---
+ kernel/sched/fair.c     | 129 +++++++++++++++++++++++++++++++++++++---
+ kernel/sched/features.h |  16 +++++
+ 2 files changed, 137 insertions(+), 8 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b4da1710c..d44243f05 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -1309,12 +1309,17 @@ enum aegis_stat {
+ 	AEGIS_ST_SYNC_KEEP,	/* WF_SYNC hints honoured */
+ 	AEGIS_ST_INELIGIBLE,	/* forced preemption skipped: wakee not eligible */
+ 	AEGIS_ST_LAT_WAIT,	/* latency-class wakeups that did not preempt */
++	AEGIS_ST_UNK_HOT,	/* 500 ms windows with the churn gate on (AEGIS_CHURN) */
++	AEGIS_ST_LAT_HOT,	/* 500 ms windows with the latency cap on (AEGIS_LATCAP) */
++	AEGIS_ST_PREEMPT_UNK,	/* preemptions by unclassified tasks */
++	AEGIS_ST_PREEMPT_MIX,	/* preemptions by light mixed tasks */
+ 	AEGIS_NR_STATS,
+ };
+ 
+ static const char * const aegis_stat_names[AEGIS_NR_STATS] = {
+ 	"windows", "preempt", "victim", "tick", "timer_arm", "timer_end", "head",
+-	"sync_strip", "sync_keep", "ineligible", "lat_wait",
++	"sync_strip", "sync_keep", "ineligible", "lat_wait", "unk_hot", "lat_hot",
++	"preempt_unknown", "preempt_mixed",
+ };
+ 
+ struct aegis_cpu {
+@@ -1323,6 +1328,8 @@ struct aegis_cpu {
+ 	int		cpu;
+ 	struct hrtimer	timer;		/* AEGIS_LAT_TIMER */
+ 	unsigned long	stat[AEGIS_NR_STATS];
++	u64		unk_ns;		/* run time of unclassified tasks (AEGIS_CHURN), monotonic */
++	u64		lat_ns;		/* run time of latency tasks above the cap (AEGIS_LATCAP) */
+ };
+ 
+ static DEFINE_PER_CPU(struct aegis_cpu, aegis_cpu);
+@@ -1342,14 +1349,105 @@ void aegis_stats_show(struct seq_file *m)
+ 	}
+ }
+ 
++#define AEGIS_GATE_WIN_NS	(500 * NSEC_PER_MSEC)
++#define AEGIS_UNK_BURST_NS	(5 * NSEC_PER_MSEC)
++#define AEGIS_CHURN_PM		150
++#define AEGIS_LATCAP_PM		800
++#define AEGIS_LATGATE_PM	250
++#define AEGIS_LAT_COOL_WINS	6
++
++static bool aegis_unk_hot, aegis_lat_hot;
++static u64 aegis_gate_start, aegis_unk_last, aegis_lat_last;
++static u32 aegis_unk_streak, aegis_lat_streak, aegis_lat_cool;
++
++static inline u32 aegis_latcap_thr(void)
++{
++	return READ_ONCE(aegis_lat_hot) ? AEGIS_LATCAP_PM * 3 / 4 : AEGIS_LATCAP_PM;
++}
++
++static inline bool aegis_lat_raw(u8 c)
++{
++	return c == AEGIS_INTERACTIVE || c == AEGIS_SLEEPY_IO;
++}
++
++/*
++ * Effective class: the classifier's, except that the two gated rules of the sched_ext version
++ * (ADR 0035, 0036) demote a task to mixed while their machine-wide gate is on
++ */
+ static inline u8 aegis_cls(struct task_struct *p)
+ {
+-	return READ_ONCE(p->aegis.cls);
++	u8 c = READ_ONCE(p->aegis.cls);
++
++	if (c == AEGIS_UNKNOWN && sched_feat(AEGIS_CHURN) && READ_ONCE(aegis_unk_hot) &&
++	    p->aegis.burst_acc >= AEGIS_UNK_BURST_NS)
++		return AEGIS_MIXED;
++	if (aegis_lat_raw(c) && sched_feat(AEGIS_LATCAP) && READ_ONCE(aegis_lat_hot) &&
++	    p->aegis.cls_init && p->aegis.e_cpu > aegis_latcap_thr())
++		return AEGIS_MIXED;
++	return c;
++}
++
++static bool aegis_win_gate(u64 used, u64 span, u32 gate, u32 *streak)
++{
++	u64 pm = div64_u64(used * 1000, span * num_online_cpus());
++
++	if (pm > gate) {
++		if (*streak < 1000)
++			(*streak)++;
++	} else {
++		*streak = 0;
++	}
++	return *streak >= 2;
++}
++
++/* Account the CPU time @d just charged to @p, then roll the machine-wide gates (500 ms) */
++static void aegis_gate_account(struct task_struct *p, u64 d)
++{
++	struct aegis_cpu *ac;
++	u64 now, ws, tu = 0, tl = 0;
++	u8 c = READ_ONCE(p->aegis.cls);
++	int cpu;
++
++	if (!sched_feat(AEGIS_CHURN) && !sched_feat(AEGIS_LATCAP))
++		return;
++	ac = this_cpu_ptr(&aegis_cpu);
++	if (c == AEGIS_UNKNOWN)
++		ac->unk_ns += d;
++	else if (aegis_lat_raw(c) && p->aegis.cls_init && p->aegis.e_cpu > aegis_latcap_thr())
++		ac->lat_ns += d;
++	now = local_clock();
++	ws = READ_ONCE(aegis_gate_start);
++	if (ws && (s64)(now - ws) < AEGIS_GATE_WIN_NS)
++		return;
++	if (cmpxchg(&aegis_gate_start, ws, now) != ws)
++		return;		/* another CPU rolled it */
++	for_each_online_cpu(cpu) {
++		tu += READ_ONCE(per_cpu_ptr(&aegis_cpu, cpu)->unk_ns);
++		tl += READ_ONCE(per_cpu_ptr(&aegis_cpu, cpu)->lat_ns);
++	}
++	if (ws) {
++		bool hot = aegis_win_gate(tu - aegis_unk_last, now - ws, AEGIS_CHURN_PM, &aegis_unk_streak);
++
++		WRITE_ONCE(aegis_unk_hot, hot && sched_feat(AEGIS_CHURN));
++		if (READ_ONCE(aegis_unk_hot))
++			aegis_stat_inc(AEGIS_ST_UNK_HOT);
++		hot = aegis_win_gate(tl - aegis_lat_last, now - ws, AEGIS_LATGATE_PM, &aegis_lat_streak);
++		if (hot && sched_feat(AEGIS_LATCAP)) {
++			aegis_lat_cool = 0;
++			WRITE_ONCE(aegis_lat_hot, true);
++		} else if (READ_ONCE(aegis_lat_hot) && ++aegis_lat_cool >= AEGIS_LAT_COOL_WINS) {
++			WRITE_ONCE(aegis_lat_hot, false);
++		}
++		if (READ_ONCE(aegis_lat_hot))
++			aegis_stat_inc(AEGIS_ST_LAT_HOT);
++	}
++	aegis_unk_last = tu;
++	aegis_lat_last = tl;
+ }
+ 
+ static inline bool aegis_lat(u8 c)
+ {
+-	return c == AEGIS_INTERACTIVE || c == AEGIS_SLEEPY_IO;
++	return aegis_lat_raw(c);
+ }
+ 
+ /* What the sched_ext version queues in its LAT DSQ: latency classes and unclassified tasks */
+@@ -1465,9 +1563,12 @@ static void aegis_charge(struct task_struct *p)
+ 	u64 sum = p->se.sum_exec_runtime;
+ 
+ 	if (a->on_cpu && sum > a->sum_in) {
+-		a->w_cpu += sum - a->sum_in;
+-		a->burst_acc += sum - a->sum_in;
++		u64 d = sum - a->sum_in;
++
++		a->w_cpu += d;
++		a->burst_acc += d;
+ 		a->sum_in = sum;
++		aegis_gate_account(p, d);
+ 	}
+ }
+ 
+@@ -10393,9 +10494,21 @@ static bool aegis_wakeup_preempt(struct task_struct *curr, struct task_struct *p
+ 
+ 	if (wake_flags & WF_FORK)
+ 		return false;
+-	force = (sched_feat(AEGIS_PREEMPT) && aegis_lat(aegis_cls(p)) &&
+-		 aegis_cls(curr) == AEGIS_CPU_BOUND) ||
+-		(sched_feat(AEGIS_KTHREAD) && (p->flags & PF_KTHREAD) && p->nr_cpus_allowed == 1);
++	{
++		u8 c = aegis_cls(p);
++		bool unk = sched_feat(AEGIS_PREEMPT_UNKNOWN) && c == AEGIS_UNKNOWN;
++		bool mix = sched_feat(AEGIS_PREEMPT_MIXED) && c == AEGIS_MIXED &&
++			   p->aegis.cls_init && p->aegis.e_cpu <= 500;
++
++		force = (sched_feat(AEGIS_PREEMPT) && (aegis_lat(c) || unk || mix) &&
++			 aegis_cls(curr) == AEGIS_CPU_BOUND) ||
++			(sched_feat(AEGIS_KTHREAD) && (p->flags & PF_KTHREAD) &&
++			 p->nr_cpus_allowed == 1);
++		if (force && unk)
++			aegis_stat_inc(AEGIS_ST_PREEMPT_UNK);
++		else if (force && mix)
++			aegis_stat_inc(AEGIS_ST_PREEMPT_MIX);
++	}
+ 	if (!force)
+ 		return false;
+ 	if (pse->sched_delayed || !entity_eligible(cfs_rq_of(pse), pse)) {
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index de6670bde..3db9d049b 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -164,3 +164,19 @@ SCHED_FEAT(AEGIS_HEAD, false)
+ SCHED_FEAT(AEGIS_SYNC, false)
+ /* a waking per-CPU kernel thread preempts its CPU */
+ SCHED_FEAT(AEGIS_KTHREAD, false)
++/* ADR 0026: wakeups of not-yet-classified tasks may preempt a cpu_bound task, like latency ones */
++SCHED_FEAT(AEGIS_PREEMPT_UNKNOWN, false)
++/* ADR 0030: a light mixed task (CPU share <= 500 permille) may preempt a cpu_bound task */
++SCHED_FEAT(AEGIS_PREEMPT_MIXED, false)
++/*
++ * ADR 0035: while unclassified tasks use more than 150 permille of the machine for two 500 ms
++ * windows in a row (a stream of new CPU-heavy tasks, make -j), an unclassified task whose
++ * current burst exceeds 5 ms is treated as mixed: no short slice, no preemption
++ */
++SCHED_FEAT(AEGIS_CHURN, false)
++/*
++ * ADR 0036: while latency-class tasks above 800 permille of CPU use more than 250 permille of
++ * the machine for two windows (600 permille while on, off after 6 cool windows), such a task is
++ * treated as mixed
++ */
++SCHED_FEAT(AEGIS_LATCAP, false)
+-- 
+2.56.1
+
