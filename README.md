@@ -18,7 +18,7 @@ quickly. The rest is not slowed down for all that.
 > measurement was made on real hardware or in the virtual machines described in the paper.
 
 **Paper**: *AEGIS: An Empirical Study of Adaptive, Workload-Aware CPU Scheduling on Linux*
-(Mohamed Bekheira, 42 Paris): [PDF](docs/paper/paper-v1.pdf) · [HTML](docs/paper/paper-v1.html)
+(Mohamed Bekheira, 42 Paris, ORCID [0009-0002-4006-0270](https://orcid.org/0009-0002-4006-0270)): [PDF](docs/paper/paper-v1.pdf) · [HTML](docs/paper/paper-v1.html)
 · French: [PDF](docs/paper/paper-v1-fr.pdf) · HAL: <https://hal.science/hal-05921149> (under moderation);
 code at tag `paper-v1`, with `paper-v1-rc1` for the runs that predate it.
 **Raw measurements**: Zenodo, <https://doi.org/10.5281/zenodo.25564604> (the
