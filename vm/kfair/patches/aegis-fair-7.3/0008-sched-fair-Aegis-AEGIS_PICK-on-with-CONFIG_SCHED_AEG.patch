@@ -1,0 +1,30 @@
+From 1fdf1c52c4917d61b0e63bd5c79f4ab08801d579 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:36:16 +0100
+Subject: [PATCH] sched/fair: Aegis: AEGIS_PICK on with
+ CONFIG_SCHED_AEGIS_DEFAULT
+
+KERN-02 A3 measured better than the deadline order in the VM (W9 p99 199 -> 106 us, short tasks
+back to EEVDF level, rpc unchanged), so linux-aegis ships it on. Without the option it stays off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/sched/features.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 887f1ee33..6baaaab1d 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -202,6 +202,6 @@ SCHED_FEAT(AEGIS_AUTOBG, AEGIS_ON)
+ /*
+  * KERN-02 A3: waiting latency-class tasks are picked first, in wakeup order (the sched_ext
+  * version's latency queue), ignoring EEVDF eligibility; after AEGIS_PICK_MAX such picks in a row
+- * with other tasks waiting, one EEVDF pick. Experimental: off even with SCHED_AEGIS_DEFAULT.
++ * with other tasks waiting, one EEVDF pick. On with SCHED_AEGIS_DEFAULT, like the other AEGIS_* features.
+  */
+-SCHED_FEAT(AEGIS_PICK, false)
++SCHED_FEAT(AEGIS_PICK, AEGIS_ON)
+-- 
+2.56.1
+

@@ -1,0 +1,33 @@
+From 5931ec987d86fa6add9cb207951a3e41f18263f3 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:26:28 +0100
+Subject: [PATCH] sched/fair: Aegis: 1 ms latency slice with
+ CONFIG_SCHED_AEGIS_DEFAULT (KERN-02)
+
+---
+ kernel/sched/fair.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 3257bee89..ca0f79157 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -1286,7 +1286,15 @@ enum aegis_class {
+ 	AEGIS_MIXED,
+ };
+ 
++/*
++ * KERN-02 (VM, 2026-12-05): with AEGIS_PICK, 100 us slices cost the service chain 23% against
++ * EEVDF; 1 ms gives it +19% and keeps the probe and interactive tails. linux-aegis takes 1 ms.
++ */
++#ifdef CONFIG_SCHED_AEGIS_DEFAULT
++__read_mostly unsigned int sysctl_sched_aegis_lat_slice = 1000000ULL;	/* ns */
++#else
+ __read_mostly unsigned int sysctl_sched_aegis_lat_slice = 100000ULL;	/* ns */
++#endif
+ __read_mostly unsigned int sysctl_sched_aegis_lat_timer = 250000ULL;	/* ns */
+ __read_mostly unsigned int sysctl_sched_aegis_head_pm = 30;		/* permille */
+ __read_mostly unsigned int sysctl_sched_aegis_sync_ns = 50000ULL;	/* ns */
+-- 
+2.56.1
+

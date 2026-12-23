@@ -1,0 +1,5 @@
+# Steam Deck: The Witcher 3 render path (docs/steam-deck.md, 20261121T112...-deck-game-threads): first match wins.
+# RenderThread and the two RenderDispatcher threads each use most of a CPU, so the classifier makes
+# them cpu_bound and the workers they feed preempt them; render forces the latency class.
+render  comm=RenderThread
+render  comm=RenderDispatche

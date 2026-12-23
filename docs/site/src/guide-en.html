@@ -1,0 +1,412 @@
+<div class="view" id="v-guide" data-nav="Guide" hidden>
+<header class="vhead"><div class="eyebrow">Guide · state as of November 23, 2026</div><h1>Understanding Aegis end to end</h1><p class="lede">The problem, the maths, the architecture, every mechanism and what it changes, the measurement method, and the order in which to read the code. Every threshold quoted is the current code's (default profile <code>p10</code>).</p></header>
+
+<section id="g-parcours"><h2>How to read this guide</h2>
+<div class="gpath">
+<a href="#g-probleme"><b>Level 1 · 30 min</b>Why Aegis exists, what EEVDF does, what sched_ext is, and the big picture.</a>
+<a href="#ch-g-mecanismes"><b>Level 2 · 1 to 2 h</b>Every mechanism, with its thresholds, its reason to exist and its measured effect, then a summary table.</a>
+<a href="#ch-g-code"><b>Level 3 · half a day</b>The measurement method, the technologies, then the code in order, with line numbers.</a>
+</div>
+<p>Every mechanism points to its <b>ADR</b> (Architecture Decision Record, <code>docs/decisions/</code>), the document that says why it is there and with which measurements it was accepted, and to its <b>phase</b> (<code>docs/phase-XX.md</code>), the original experiment report.</p>
+<p>Task classes keep the same label throughout. In lavender, the classes served first (latency): <span class="cls int">interactive</span> <span class="cls io">sleepy_io</span>. In slate, the batch classes: <span class="cls cpu">cpu_bound</span> <span class="cls mix">mixed</span>. Dashed: <span class="cls unk">unknown</span>.</p>
+</section>
+
+<header class="chapter" id="ch-g-comprendre"><div class="eyebrow">Level 1</div><h2 class="ch-title">Understand</h2><p class="lede">The problem, the reference (EEVDF), the mechanism (sched_ext) and the architecture of Aegis.</p></header>
+
+<section id="g-probleme"><h2>The problem</h2>
+<p>A computer spends a lot of its time <b>overloaded</b>: a build, a render or an encode fills every core. Meanwhile other tasks must react fast: the mouse, a game that must produce a frame every 7 ms, a server answering a request, a language model producing tokens.</p>
+<p>These reactive tasks sleep most of the time, wake up, work for a few tens of microseconds, then sleep again. What matters to them is not the amount of CPU but the <b>delay between waking up and actually running</b>: the <em>wakeup latency</em>.</p>
+<p>Linux's standard scheduler (EEVDF) is built for <b>fairness</b>: each task gets its share of CPU time. But it does not know that a task is reactive: under saturation, it waits its turn behind the CPU-bound tasks.</p>
+<div class="dg"><svg viewBox="0 0 680 190" role="img" aria-label="Timeline of one CPU under EEVDF and under Aegis">
+<text x="10" y="22" class="tb">One CPU, 2 CPU-bound tasks + 1 interactive task waking at t = 1 ms</text>
+<text x="10" y="62" class="t">EEVDF</text>
+<rect x="90" y="46" width="180" height="26" rx="4" class="cpu"/><text x="180" y="64" class="tw" text-anchor="middle">compute A (3 ms)</text>
+<rect x="270" y="46" width="180" height="26" rx="4" class="cpu2"/><text x="360" y="64" class="tw" text-anchor="middle">compute B (3 ms)</text>
+<rect x="450" y="46" width="12" height="26" rx="3" class="int"/>
+<line x1="150" y1="40" x2="150" y2="80" class="la"/><text x="150" y="94" class="ts" text-anchor="middle">wakeup</text>
+<path d="M150 84 H456" class="la dash"/><text x="300" y="112" class="ts" text-anchor="middle">waits several ms (2.5 ms at p99.9 measured with 2N tasks)</text>
+<text x="10" y="152" class="t">Aegis</text>
+<rect x="90" y="136" width="60" height="26" rx="4" class="cpu"/>
+<rect x="150" y="136" width="12" height="26" rx="3" class="int"/>
+<rect x="162" y="136" width="240" height="26" rx="4" class="cpu"/><text x="282" y="154" class="tw" text-anchor="middle">compute A resumes, cache intact</text>
+<line x1="150" y1="130" x2="150" y2="170" class="la"/><text x="150" y="184" class="ts" text-anchor="middle">wakeup → immediate preemption (~10 µs)</text>
+</svg></div>
+<p class="dgcap">Simplified, not to scale. Slate: CPU-bound tasks; lavender: the interactive task.</p>
+<p>Remedies exist (<code>nice</code>, <code>SCHED_BATCH</code>, cgroups, <code>SCHED_IDLE</code>), but someone has to know which task is which and set them by hand. <b>The idea of Aegis: let the scheduler find out by itself</b>, by watching how each task behaves, and adapt its policy.</p>
+</section>
+
+<section id="g-eevdf"><h2>EEVDF: the maths of the reference</h2>
+<p>EEVDF (<em>Earliest Eligible Virtual Deadline First</em>, Stoica 1995) has scheduled Linux's fair class since 6.6. Understanding it explains why it makes tasks wait, and why Aegis borrows some of its ideas.</p>
+<h3>Virtual time</h3>
+<p>Each task <i>i</i> has a weight <i>wᵢ</i> set by its <code>nice</code> (1024 at nice 0, about ×1.25 per step: nice 19 → 15, nice −20 → 88,761). When it runs for Δt:</p>
+<div class="formula">vᵢ ← vᵢ + Δt × 1024 / wᵢ</div>
+<p>A heavy task's virtual time advances slowly: it gets more CPU before being "ahead".</p>
+<h3>Lag and eligibility</h3>
+<div class="formula">V    = Σ wᵢ·vᵢ / Σ wᵢ           average virtual time of the queue
+lagᵢ = wᵢ × (V − vᵢ)            what the task is owed
+eligible ⇔ lagᵢ ≥ 0</div>
+<h3>Virtual deadline and choice</h3>
+<p>Each task asks for a slice <i>rᵢ</i>: 0.75 ms × (1 + log₂ min(CPUs, 8)), i.e. 3 ms here.</p>
+<div class="formula">vdᵢ = vᵢ + rᵢ × 1024 / wᵢ
+choice: among eligible tasks, the smallest deadline vdᵢ</div>
+<p>A woken task is placed with its lag kept (<code>PLACE_LAG</code>) and preempts only if its deadline is earlier.</p>
+<p class="note"><b>Why it waits.</b> CPU-bound tasks have deadlines too, and each runs a whole slice. With 2 CPU-bound tasks per CPU, the woken task can wait several milliseconds. A shorter slice (<code>sched_runtime</code>) brings its deadline forward, which is what <a href="#g-variantes">eevdf-tune</a> does, but it must be done task by task.</p>
+</section>
+
+<section id="g-schedext"><h2>sched_ext in 10 minutes</h2>
+<p><b>sched_ext</b> (Linux 6.12) is a scheduling class whose policy is an <b>eBPF</b> program loaded at run time. eBPF is a restricted language, checked by the kernel before loading (no infinite loop, no invalid memory access), that runs inside the kernel at native speed.</p>
+<h3>The callbacks</h3>
+<div class="tablewrap"><table>
+<tr><th>callback</th><th>when</th><th>what Aegis does there</th></tr>
+<tr><td><code>select_cpu</code></td><td>a task wakes up</td><td>picks a CPU, puts the task straight on an idle one</td></tr>
+<tr><td><code>enqueue</code></td><td>the task must be queued</td><td>preemption, choice of the LAT or BATCH queue</td></tr>
+<tr><td><code>dispatch</code></td><td>a CPU's local queue is empty</td><td>picks the next task</td></tr>
+<tr><td><code>runnable</code> / <code>quiescent</code></td><td>the task becomes ready / goes to sleep</td><td>blocked time (S or D)</td></tr>
+<tr><td><code>running</code> / <code>stopping</code></td><td>the task takes / leaves the CPU</td><td>bursts, virtual time, classifier windows</td></tr>
+<tr><td><code>tick</code></td><td>periodic tick</td><td>slice and lag checks</td></tr>
+</table></div>
+<h3>The queues (DSQs)</h3>
+<p>Each CPU has a <b>local DSQ</b>, the only one it runs. The program creates its own shared queues (Aegis: LAT and BATCH), ordered by virtual time, and moves tasks to local queues in <code>dispatch</code>. Inserting a task at the head of a local queue with <code>SCX_ENQ_PREEMPT</code> forces the CPU to drop its current task: that is <b>preemption</b>.</p>
+<h3>Partial or switch-all</h3>
+<ul>
+<li><b>Partial</b>: only <code>SCHED_EXT</code> tasks (started with <code>aegis-sched run -- CMD</code>) run under Aegis; everything else stays under EEVDF, which keeps priority. The default, safe for a machine reached only remotely.</li>
+<li><b>Switch-all</b>: every normal task runs under Aegis. Used for the ranking and the game, server and inference campaigns.</li>
+</ul>
+<h3>The safety net</h3>
+<p>If the program misbehaves (a ready task waits more than 5 s, a BPF error, the loader dies), the kernel <b>ejects</b> the scheduler and every task returns to EEVDF, with no reboot. This is what makes experiments safe on a real machine.</p>
+</section>
+
+<section id="g-archi"><h2>Architecture of Aegis</h2>
+<div class="dg"><svg viewBox="0 0 700 330" role="img" aria-label="Architecture: Rust loader in user space, eBPF program in the kernel">
+<rect x="10" y="30" width="300" height="290" rx="12" class="zu"/>
+<text x="24" y="54" class="tb">User space (Rust)</text><text x="24" y="72" class="ts">scheduler/userspace · aegis-sched binary</text>
+<rect x="26" y="88" width="268" height="44" rx="8" class="box"/><text x="38" y="107" class="t">Before loading</text><text x="38" y="123" class="ts">kernel BTF, constants, options → .rodata</text>
+<rect x="26" y="140" width="268" height="44" rx="8" class="box"/><text x="38" y="159" class="t">1 s loop</text><text x="38" y="175" class="ts">counters → stats.json, invariants, exit</text>
+<rect x="26" y="192" width="268" height="44" rx="8" class="box"/><text x="38" y="211" class="t">auto-bg (ADR 0022)</text><text x="38" y="227" class="ts">spots thread pools, tags them</text>
+<rect x="26" y="244" width="268" height="44" rx="8" class="box"/><text x="38" y="263" class="t">tune · roles · restart</text><text x="38" y="279" class="ts">live settings, explicit rules, reload</text>
+<rect x="390" y="30" width="300" height="290" rx="12" class="zk"/>
+<text x="404" y="54" class="tb">Kernel: sched_ext</text><text x="404" y="72" class="ts">scheduler/bpf/aegis.bpf.c + taskwin.bpf.h</text>
+<rect x="406" y="88" width="268" height="62" rx="8" class="box"/><text x="418" y="107" class="t">Callbacks (hot path)</text><text x="418" y="123" class="tm">select_cpu · enqueue · dispatch</text><text x="418" y="139" class="tm">running · stopping · tick …</text>
+<rect x="406" y="158" width="268" height="44" rx="8" class="box"/><text x="418" y="177" class="t">Per-task state (task storage)</text><text x="418" y="193" class="ts">windows, averages, class, vtime</text>
+<rect x="406" y="210" width="268" height="44" rx="8" class="box"/><text x="418" y="229" class="t">LAT + per-LLC BATCH queues</text><text x="418" y="245" class="ts">ordered by virtual time</text>
+<rect x="406" y="262" width="268" height="44" rx="8" class="box"/><text x="418" y="281" class="t">250 µs LAT timer · per-CPU state</text><text x="418" y="297" class="ts">bpf_timer, cpu_ctx</text>
+<path d="M294 110 H400" class="la"/><polygon points="406,110 398,106 398,114" class="ah"/><text x="350" y="102" class="ts" text-anchor="middle">loads</text>
+<path d="M400 180 H300" class="ln"/><polygon points="294,180 302,176 302,184" class="am"/><text x="350" y="172" class="ts" text-anchor="middle">reads maps</text>
+<path d="M294 214 H400" class="ln"/><polygon points="406,214 398,210 398,218" class="am"/><text x="350" y="206" class="ts" text-anchor="middle">writes tags</text>
+</svg></div>
+<p class="dgcap">The hot path (every wakeup, every pick) is entirely in eBPF, in constant or bounded time. The Rust loader prepares, watches and adjusts once per second.</p>
+<ul>
+<li><b>Hot path in eBPF.</b> No decision goes through user space: a round trip would cost as much as the latency we want to save.</li>
+<li><b>Integer arithmetic.</b> eBPF has no floating point: shares in per mille (‰), logarithms approximated piecewise.</li>
+<li><b>Safe fallback.</b> If anything goes wrong, sched_ext hands the machine back to EEVDF.</li>
+</ul>
+<p>The policy in one sentence: <b>watch every task, classify it, serve the reactive classes first by preempting CPU-bound tasks, and rein that priority in where the classification would be wrong at scale.</b></p>
+</section>
+
+<header class="chapter" id="ch-g-mecanismes"><div class="eyebrow">Level 2</div><h2 class="ch-title">The mechanisms</h2><p class="lede">From wakeup to running: each step, each rule, its threshold and what it changed in the measurements.</p></header>
+
+<section id="g-vie"><h2>The life of a task</h2>
+<div class="dg"><svg viewBox="0 0 720 300" role="img" aria-label="Path of a wakeup in Aegis">
+<rect x="10" y="20" width="120" height="40" rx="20" class="box"/><text x="70" y="45" class="tb" text-anchor="middle">wakeup</text>
+<path d="M130 40 H164" class="ln"/><polygon points="170,40 162,36 162,44" class="am"/>
+<rect x="170" y="20" width="150" height="40" rx="8" class="box"/><text x="245" y="38" class="tm" text-anchor="middle">select_cpu</text><text x="245" y="53" class="ts" text-anchor="middle">placement</text>
+<path d="M320 40 H354" class="ln"/><polygon points="360,40 352,36 352,44" class="am"/>
+<rect x="360" y="20" width="150" height="40" rx="8" class="box"/><text x="435" y="45" class="t" text-anchor="middle">idle CPU?</text>
+<path d="M510 40 H544" class="la"/><polygon points="550,40 542,36 542,44" class="ah"/><text x="530" y="32" class="ts" text-anchor="middle">yes</text>
+<rect x="550" y="20" width="160" height="40" rx="8" class="box"/><text x="630" y="38" class="t" text-anchor="middle">CPU's local queue</text><text x="630" y="53" class="ts" text-anchor="middle">runs right away</text>
+<path d="M435 60 V94" class="ln"/><polygon points="435,100 431,92 439,92" class="am"/><text x="447" y="84" class="ts">no</text>
+<rect x="360" y="100" width="150" height="40" rx="8" class="box"/><text x="435" y="118" class="tm" text-anchor="middle">enqueue</text><text x="435" y="133" class="ts" text-anchor="middle">preempt?</text>
+<path d="M510 120 H544" class="la"/><polygon points="550,120 542,116 542,124" class="ah"/>
+<rect x="550" y="100" width="160" height="40" rx="8" class="box"/><text x="630" y="117" class="t" text-anchor="middle">preempts a cpu_bound</text><text x="630" y="132" class="ts" text-anchor="middle">head of local queue</text>
+<path d="M435 140 V174" class="ln"/><polygon points="435,180 431,172 439,172" class="am"/><text x="447" y="164" class="ts">no victim</text>
+<rect x="300" y="180" width="110" height="40" rx="8" class="box"/><text x="355" y="198" class="tb" text-anchor="middle">LAT</text><text x="355" y="212" class="ts" text-anchor="middle">+ 250 µs timer</text>
+<rect x="460" y="180" width="110" height="40" rx="8" class="box"/><text x="515" y="198" class="tb" text-anchor="middle">BATCH</text><text x="515" y="212" class="ts" text-anchor="middle">one per LLC</text>
+<path d="M355 220 V250 H380" class="ln"/><path d="M515 220 V250 H490" class="ln"/>
+<rect x="380" y="250" width="110" height="40" rx="8" class="box"/><text x="435" y="268" class="tm" text-anchor="middle">dispatch</text><text x="435" y="282" class="ts" text-anchor="middle">next task</text>
+<rect x="20" y="110" width="250" height="150" rx="10" class="zk"/>
+<text x="34" y="132" class="tb">Meanwhile, every time</text>
+<text x="34" y="154" class="t">running / stopping:</text><text x="34" y="171" class="ts">bursts, CPU time, virtual time</text>
+<text x="34" y="194" class="t">runnable / quiescent:</text><text x="34" y="211" class="ts">blocked time S and D</text>
+<text x="34" y="234" class="t">every 100 ms:</text><text x="34" y="251" class="ts">window closed → classifier</text>
+</svg></div>
+<p class="dgcap">The class computed by the classifier decides at every step: who may preempt, who may be preempted, which queue to join.</p>
+</section>
+
+<section id="g-classif"><h2>The classifier: observe, average, decide</h2>
+<p>The heart of Aegis (<code>scheduler/bpf/taskwin.bpf.h</code>, ADR 0009, phases 02 and 03). It only sees what the kernel shows through the callbacks, and it decides fast, in integers.</p>
+<h3>1. Measure over a 100 ms window</h3>
+<div class="formula">own     = CPU time + blocked time               (waiting to run excluded)
+x_cpu   = 1000 × CPU time / own                  ‰ of its own time spent computing
+x_wake  = wakeups × 10⁹ / d                      wakeups per second
+x_blk   = 1000 × blocked time / own              ‰ of its time spent sleeping
+x_dfrac = 1000 × time in D / blocked time        ‰ of sleep spent waiting for I/O
+x_burst = lg( mean burst in µs )                 open burst included</div>
+<p>Why exclude waiting to run? On a saturated machine an interactive task waits a lot for the CPU. Counting that wait would make it look asleep, and its class would depend on the load. Without it, the class describes the task itself.</p>
+<h3>2. Logarithm in integers</h3>
+<p>Bursts range from a few µs to hundreds of ms: in a linear average, one 100 ms burst would swamp a hundred 50 µs ones. The classifier works on a log scale, approximated piecewise:</p>
+<div class="formula">lg(x) = 1000 × ⌊log₂ x⌋ + 1000 × (x − 2ᵏ) / 2ᵏ        with 2ᵏ ≤ x &lt; 2ᵏ⁺¹
+lg(2,000 µs) = 10,000 + 1000 × 976 / 1024 = 10,953       "2 ms" threshold
+lg(5,000 µs) = 12,220                                     "5 ms" threshold</div>
+<h3>3. Smooth: the exponential moving average</h3>
+<div class="formula">a = min(1000, 500 × d / 100 ms)       α = 0.5 for a full window
+e ← e + a × (x − e) / 1000</div>
+<p>With α = 0.5 the gap between old and new value halves every window: after a change in behaviour, 50% of the way in 100 ms, 75% in 200 ms, 87.5% in 300 ms.</p>
+<h3>4. Decide: ordered rules</h3>
+<div class="dg"><svg viewBox="0 0 700 300" role="img" aria-label="Order of the classifier rules">
+<rect x="10" y="10" width="300" height="40" rx="8" class="box"/><text x="22" y="35" class="t">0. Does the current class still hold? (loose)</text>
+<path d="M310 30 H360" class="la"/><text x="335" y="23" class="ts" text-anchor="middle">yes</text><text x="370" y="35" class="t">keep the class</text>
+<rect x="10" y="62" width="300" height="40" rx="8" class="box"/><text x="22" y="87" class="t">1. blocked ≥ 30% and ≥ 50% of it in D</text>
+<path d="M310 82 H360" class="la"/><rect x="368" y="71" width="90" height="22" rx="11" class="c-io"/><text x="413" y="86" class="cl off" text-anchor="middle">sleepy_io</text>
+<rect x="10" y="114" width="300" height="40" rx="8" class="box"/><text x="22" y="139" class="t">2. CPU ≥ 70% and mean burst ≥ 5 ms</text>
+<path d="M310 134 H360" class="la"/><rect x="368" y="123" width="90" height="22" rx="11" class="c-cpu"/><text x="413" y="138" class="cl inv" text-anchor="middle">cpu_bound</text>
+<rect x="10" y="166" width="300" height="40" rx="8" class="box"/><text x="22" y="191" class="t">3. burst ≤ 2 ms and ≥ 20 wakeups/s</text>
+<path d="M310 186 H360" class="la"/><rect x="368" y="175" width="90" height="22" rx="11" class="c-int"/><text x="413" y="190" class="cl on" text-anchor="middle">interactive</text>
+<rect x="10" y="218" width="300" height="40" rx="8" class="box"/><text x="22" y="243" class="t">4. blocked ≥ 50% and &lt; 20 wakeups/s</text>
+<path d="M310 238 H360" class="la"/><rect x="368" y="227" width="90" height="22" rx="11" class="c-io"/><text x="413" y="242" class="cl off" text-anchor="middle">sleepy_io</text>
+<text x="22" y="285" class="t">5. otherwise</text>
+<path d="M310 280 H360" class="la"/><rect x="368" y="269" width="90" height="22" rx="11" class="c-mix"/><text x="413" y="284" class="cl off" text-anchor="middle">mixed</text>
+<rect x="480" y="62" width="210" height="176" rx="10" class="zk"/>
+<text x="492" y="84" class="tb">Hysteresis</text>
+<text x="492" y="106" class="t">observed for under 300 ms:</text>
+<rect x="492" y="114" width="84" height="22" rx="11" class="c-unk"/><text x="534" y="129" class="cl off" text-anchor="middle">unknown</text>
+<text x="492" y="162" class="t">changing class:</text>
+<text x="492" y="180" class="ts">the new one must hold 200 ms</text>
+<text x="492" y="198" class="ts">(2 windows) in a row</text>
+<text x="492" y="222" class="ts">confidence = streak × 250 (0 to 1000)</text>
+</svg></div>
+<p class="dgcap">Rules are tried in order; the first that matches gives the candidate class. Step 0 makes classes "sticky".</p>
+<p>Stay thresholds: <span class="cls cpu">cpu_bound</span> stays while CPU ≥ 50% and bursts ≥ 2 ms; <span class="cls int">interactive</span> while bursts ≤ 4 ms and ≥ 10 wakeups/s; <span class="cls io">sleepy_io</span> while (blocked ≥ 20% and D ≥ 30%) or (blocked ≥ 40% and &lt; 40 wakeups/s). Without this margin, a task on the boundary would change class every window.</p>
+<details class="gloss"><summary>Worked example: a UI thread and a CPU-bound task</summary>
+<p><b>UI thread</b>: 300 µs of work every 10 ms. Over 100 ms: 10 wakeups, 3 ms of CPU, 97 ms blocked in S.</p>
+<div class="formula">x_cpu   = 1000 × 3 / 100 = 30 ‰
+x_wake  = 10 × 10⁹ / 10⁸ = 100 wakeups/s
+x_burst = lg(300) = 8,000 + 1000 × 44 / 256 = 8,171     ≤ 10,953 → burst ≤ 2 ms
+rule 1: no D → no;  rule 2: CPU 3% → no
+rule 3: burst ≤ 2 ms and 100 ≥ 20 → interactive</div>
+<p><b>CPU-bound task</b>: runs continuously, preempted every 10 ms (the slice).</p>
+<div class="formula">x_cpu = 1000 ‰;  x_burst = lg(10,000) = 13,220   ≥ 12,220 → burst ≥ 5 ms
+rule 2: CPU ≥ 70% and burst ≥ 5 ms → cpu_bound</div>
+</details>
+<p><b>Measured accuracy</b> (<code>docs/phase-03-eval.md</code>): under contention, 95.0% of windows right after warm-up, 100% on steady workloads, 3.3% left <span class="cls unk">unknown</span>. So also 5% wrong: on a machine taking hundreds of thousands of decisions per second, thousands of errors per second. Hence the <a href="#g-gates">gates</a>.</p>
+<p class="note"><b>Tried and dropped here:</b> predicting the next burst (phase 05, no gain), a learned decision tree (phase 15, no better than fixed rules), online auto-tuning (phase 14). Simple, readable rules won.</p>
+</section>
+
+<section id="g-placement"><h2>Placing a wakeup: <code>select_cpu</code></h2>
+<p>On every wakeup Aegis looks for an idle CPU, in this order. If it finds one, the task goes straight there, without the queues.</p>
+<div class="feat"><h4>Packing at low load <code>--pack</code></h4><div class="meta">ADR 0025 · phases 17, 32</div>
+<p>While fewer than a quarter of the CPUs are busy, wakeups go to a small fixed set of whole cores, LLC by LLC. The other cores stay in deep sleep: energy, shared cache. Sync wakeups are excluded.</p></div>
+<div class="feat"><h4>Previous CPU if idle <code>--prev-idle</code></h4><div class="meta">ADR 0016 · phases 13, 18</div>
+<p>The last CPU's cache still holds the task's data. Otherwise the standard search: a fully idle core, then any idle CPU.</p></div>
+<div class="feat"><h4>Trustworthy sync wakeups <code>--sync-guard</code>, <code>--sync-learn</code></h4><div class="meta">ADR 0015, 0019 · phases 13, 21</div>
+<p>A sync wakeup says "I wake this task and go to sleep, take my CPU". Aegis learns per waker: the hint is trusted only if, in 75% of its recent sync wakeups, the waker did block within 50 µs. Before this guard, the client/server latency tail reached 21 ms.</p></div>
+<div class="feat"><h4>Sync wakeups near the waker <code>--sync-affine</code></h4><div class="meta">ADR 0029 · phases 33, 42</div>
+<p>While fewer than an eighth of the CPUs are busy, a sync wakeup stays in the waker's LLC: both tasks share one L3 cache.</p></div>
+</section>
+
+<section id="g-enqueue"><h2>Busy machine: preempt or queue</h2>
+<p>No idle CPU: the task goes through <code>enqueue</code>. Special cases first, then preemption, then the queues.</p>
+<div class="feat"><h4>Pinned kernel threads <code>--kthread-boost</code></h4><div class="meta">ADR 0017 · phase 20</div>
+<p>A kernel thread bound to one CPU preempts that CPU. In switch-all mode, without it, SQLite lost 17%: its writes waited for a kernel thread stuck behind CPU-bound tasks.</p></div>
+<div class="feat"><h4>Victims keep their cache <code>--victim-local</code>, <code>--victim-drain</code></h4><div class="meta">P08, ADR 0016 · phases 08, 13, 31</div>
+<p>The preempted task goes back to <i>its own</i> CPU's local queue, to find its cache again as soon as the interactive task is done. Unless that CPU has not served the queues for 100 ms, or the task is more than a slice ahead in virtual time (respect for <code>nice</code>).</p></div>
+<div class="feat"><h4>Sync wakeup from another CCX <code>--wake-llc</code></h4><div class="meta">ADR 0024 · phases 12, 31</div>
+<p>Under saturation, a task woken synchronously from another group of cores (CCX, with its own L3) goes to the waker's CPU, to stay in the same cache.</p></div>
+<h3>Wakeup preemption (ADR 0010)</h3>
+<p>The mechanism behind most of the gain. The woken task looks for a CPU running a <span class="cls cpu">cpu_bound</span> task (its previous CPU first). The CPU found is <b>reserved</b> (one preemption at a time targets it), and the task is inserted at the head of its local queue with <code>SCX_ENQ_PREEMPT</code>.</p>
+<div class="tablewrap"><table>
+<tr><th>the woken task is…</th><th>may preempt?</th><th>rule</th></tr>
+<tr><td><span class="cls int">interactive</span> <span class="cls io">sleepy_io</span></td><td>yes</td><td>ADR 0010</td></tr>
+<tr><td><span class="cls unk">unknown</span> (first 300 ms)</td><td>yes, unless the churn gate is on</td><td>ADR 0026, 0035</td></tr>
+<tr><td><span class="cls mix">mixed</span> at ≤ 50% of a CPU</td><td>yes</td><td>ADR 0030 (games)</td></tr>
+<tr><td><span class="cls cpu">cpu_bound</span> fan-out, &gt; 2 ms behind</td><td>yes</td><td>ADR 0032</td></tr>
+<tr><td>other</td><td>no</td><td></td></tr>
+</table></div>
+<p><b>Only <span class="cls cpu">cpu_bound</span> tasks can be victims.</b> An interactive, mixed or unknown task is never preempted: the advantage granted stays bounded, and a misclassification cannot cascade.</p>
+<p class="note"><b>Why <code>unknown</code> tasks preempt (ADR 0026).</b> A new task has no history. Before this rule, every task spent its first 300 ms in LAT unable to preempt: the 250 µs timer set a ~266 µs floor on interactive p99. With the rule: 267 → 9 µs. And the short processes of a build finish before they are even classified.</p>
+<h3>Otherwise: two queue families</h3>
+<ul>
+<li><b>LAT</b>: latency classes and <span class="cls unk">unknown</span>, ordered by virtual time.</li>
+<li><b>BATCH</b>, one per LLC (<code>--llc-batch</code>, ADR 0024): <span class="cls cpu">cpu_bound</span> and <span class="cls mix">mixed</span>. A CPU serves its own LLC's queue first, then steals from another (the most loaded or the furthest behind).</li>
+</ul>
+</section>
+
+<section id="g-vtime"><h2>Virtual time and <code>nice</code></h2>
+<div class="formula">vtime ← vtime + Δt_CPU × 1024 / weight(nice)          kernel's exact table (ADR 0036)
+on insert: vtime ← max(vtime, vtime_now − slice)        sleep credit ≤ 1 slice</div>
+<div class="feat"><h4>Bounded sleep credit</h4><div class="meta">architecture, §4</div>
+<p>A task that slept for long does not jump ahead of everyone on waking: its credit is capped at one slice (10 ms).</p></div>
+<div class="feat"><h4>Light sleepers at the head <code>--clamp-head-pm 30</code></h4><div class="meta">P10 · phase 10</div>
+<p>A task using at most 3% of a CPU goes to the head of its queue. Otherwise it ended up behind hundreds of tasks.</p></div>
+<div class="feat"><h4>A clock that ignores resumes <code>--vclock-fresh</code></h4><div class="meta">ADR 0023 · phase 30</div>
+<p>The queue clock does not move when a preempted task resumes. Without this rule, <code>nice 19</code> tasks got 6 to 9% of the CPU instead of about 1.5%.</p></div>
+<div class="feat"><h4>Exact nice weights <code>--exact-nice</code></h4><div class="meta">ADR 0036 · FAIR-03</div>
+<p>Virtual time uses the kernel's <code>sched_prio_to_weight</code> table (nice 0 = 1024, each step ≈ ×1.25) rather than sched_ext's rounded weight: the user's <code>nice</code> is honoured exactly.</p></div>
+</section>
+
+<section id="g-dispatch"><h2>Picking the next task</h2>
+<p>When its local queue is empty, a CPU:</p>
+<ol>
+<li><b>Keeps the previous task</b> if its slice expired but it is not ahead of the BATCH head and no LAT task waits (<code>--fair-keep</code>, ADR 0018). Without it, two tasks of different weights alternated strictly.</li>
+<li><b>Serves LAT, then BATCH</b>. After 4 LAT picks in a row while BATCH waits, it serves BATCH (<code>--lat-burst 4</code>, anti-starvation).</li>
+<li><b>Prefers in BATCH a task that ran on this CPU</b> (<code>--local-dispatch-batch</code>): at most 32 entries examined, back to order after 16 picks or if the head has waited 250 ms.</li>
+<li><b>Keeps the previous task</b> if no queue has work.</li>
+</ol>
+<p class="note"><b>One slice for everyone: 10 ms</b> (ADR 0037; 20 ms before November 24). Profile <code>p10</code> removed per-class slices. Counter-intuitive but measured: wakeup preemption, not a short slice, protects latency. CPU-bound tasks gain long slices and a warm cache.</p>
+<div class="feat"><h4>The 250 µs LAT timer</h4><div class="meta">P10 · docs/lat-timer.md</div>
+<p>A task queued in LAT without preempting arms a 250 µs BPF timer. If it expires while LAT still waits, it kicks CPUs running compute work in turn. Independent of <code>CONFIG_HZ</code>: the old tick-based bound waited up to 1 ms, or 4 ms on 250 Hz kernels.</p></div>
+<div class="feat"><h4>Lag preemption for fan-out tasks <code>--batch-lag-preempt</code></h4><div class="meta">ADR 0032 · GAMING-03/04 · mode 37</div>
+<p>A game's main loop (0 A.D.) is <span class="cls cpu">cpu_bound</span>, but it hands work to its threads and waits for them: if it waits behind other tasks' slices, the whole game slows down. A task that recently woke at least 8 threads of its own process, and lags more than 2 ms behind the BATCH head, may preempt on wakeup; its victim returns to the virtual-time order. 2,000-turn replay under load: 24.5 → 18.3 s (EEVDF unloaded: 17.3 s).</p></div>
+</section>
+
+<section id="g-gates"><h2>The gates</h2>
+<p>A classifier right 95% of the time is wrong thousands of times per second. Three gates detect the situations where a systematic error would do damage, and switch the faulty rule off only then. They measure over 500 ms windows and require two in a row, so as not to oscillate.</p>
+<div class="feat"><h4>Churn <code>--unknown-churn-pm 40</code> + <code>--churn-ext-share</code></h4><div class="meta">ADR 0035, 0038 · FAIR-05, KYBER-01</div>
+<p><b>Problem:</b> a task that lives less than 300 ms never leaves <span class="cls unk">unknown</span>, and unknown tasks preempt. A stream of 50 ms tasks took the machine: 24 CPU-bound tasks at 9% of their share, max lag 4.6 s.</p>
+<p><b>Rule:</b> while unknown tasks use more than 4% of the CPU time Aegis schedules for two windows in a row, an unknown task whose open burst reaches 5 ms goes to BATCH; the rule stays on 2 s after the share drops. Until December 4 the share was taken over the whole machine (15%), so a build confined to part of the CPUs escaped it.</p>
+<p><b>Effect:</b> share error 92% → 10%. Kernel ablation: without it, the p99 of a build + interactive mix triples (141 → 427 µs). A Kyber session beside a build on 16 of 24 CPUs: p99 190 → 64 ms (EEVDF 122). <code>--no-churn-ext-share</code> restores the machine base.</p></div>
+<div class="feat"><h4>Gated latency cap <code>--lat-cpu-cap 800</code></h4><div class="meta">ADR 0036 · FAIR-01, FAIR-06 · gate 250 ‰</div>
+<p><b>Problem:</b> a task computing 90% of the time with frequent short sleeps classifies <span class="cls int">interactive</span> and preempts at every wakeup: 211,000 preemptions in 12 s, 81% of a CPU for it against 18% for the CPU-bound tasks.</p>
+<p><b>Rule:</b> a latency-class task above 80% CPU is treated as <span class="cls mix">mixed</span>, but only while such tasks use more than 25% of the machine, so that a busy game render thread keeps its priority on a desktop.</p></div>
+<div class="feat"><h4>Automatic background <code>--auto-bg</code></h4><div class="meta">ADR 0022 · EXP-01 · in the loader</div>
+<p><b>Problem:</b> hackbench or a worker pool starts hundreds of threads with very short bursts: each looks interactive; together they flood LAT.</p>
+<p><b>Rule:</b> the loader spots a group of at least 32 same-named threads that together use at least 4 CPUs in short bursts, and tags them <span class="cls cpu">cpu_bound</span>.</p>
+<p><b>Effect:</b> probe under hackbench 1.2 ms → 23 µs; without it, hackbench is 13% slower (kernel ablation).</p></div>
+<p class="note"><b>The common principle:</b> these gates look at the aggregate effect of a class on the machine (its total CPU share), not at one task. An occasional error costs little; a systematic one shows in the aggregate and pulls the brake.</p>
+</section>
+
+<section id="g-loader"><h2>The loader and safety</h2>
+<p>The <code>aegis-sched</code> binary (Rust, <code>scheduler/userspace/src</code>) does everything that need not be fast.</p>
+<ul>
+<li><b>Before loading</b> (<code>loader.rs</code>, <code>btf.rs</code>): sched_ext constants read from the kernel's BTF, no silent fallback (ADR 0006); partial mode enforced except switch-all in a VM or with an operator present (ADR 0003). Options become <code>.rodata</code> constants known to the BPF verifier.</li>
+<li><b>After attaching</b> (<code>sysfs.rs</code>): checks state, name and mode in <code>/sys/kernel/sched_ext</code>; detaches at the slightest deviation.</li>
+<li><b>Every second</b> (<code>counters.rs</code>): 60+ BPF counters, invariants ("preemptions ≤ wakeups"), <code>stats.json</code>.</li>
+<li><b>Automatic reload</b> (<code>restart.rs</code>) after a CPU change (hotplug), at most 10 per minute.</li>
+<li><b>Live settings</b> (<code>tune.rs</code>, ADR 0014): timer, slices, <code>lat_burst</code>.</li>
+<li><b>Near-zero idle cost</b> (ADR 0027): <code>dispatch()</code> exits at once when there is nothing to do; the loader takes 0.63% of one CPU.</li>
+</ul>
+<p><b>BPF side:</b> a progress guard requeues any task that waits too long; victims are never left off-queue. In 432 switch-all runs of the ranking, the watchdog never fired.</p>
+<p><b>Gate A</b> (<code>scripts/gate-a.sh</code>): before any campaign, a 30 s test checks real activation, that only the expected tasks run on sched_ext, that the CPU time counted by Aegis matches <code>rusage</code> (±10%), and the return to <code>disabled</code>. Any anomaly triggers <code>scripts/recover.sh</code>.</p>
+</section>
+
+<section id="g-influence"><h2>Who influences what: the table</h2>
+<p>Every default option has a <code>--no-…</code> form or a value 0 for ablations (<code>aegis-sched start --help</code>).</p>
+<div class="tablewrap"><table>
+<tr><th>mechanism</th><th>acts on</th><th>measured effect</th><th>ADR</th></tr>
+<tr><td>rule-based classifier</td><td>everything</td><td>95% of windows right</td><td class="n">0009</td></tr>
+<tr><td>wakeup preemption, LAT/BATCH queues</td><td>wakeup latency</td><td>probe p99.9 2N: 2,011 → 15 µs</td><td class="n">0010</td></tr>
+<tr><td>250 µs timer, local victim, 3% head of queue</td><td>waiting in LAT</td><td>tail bounded independently of the tick</td><td class="n">0013</td></tr>
+<tr><td>sync wakeup guard and learning</td><td>client/server</td><td>RPC tail 21 ms → normal</td><td class="n">0015, 0019</td></tr>
+<tr><td>victim drain, idle previous CPU</td><td>starvation, cache</td><td>watchdog stall removed</td><td class="n">0016</td></tr>
+<tr><td>kernel thread boost</td><td>I/O in switch-all</td><td>SQLite −17% avoided</td><td class="n">0017</td></tr>
+<tr><td>keep the previous task</td><td>respect for nice</td><td>no more strict alternation</td><td class="n">0018</td></tr>
+<tr><td>automatic background</td><td>thread pools</td><td>hackbench probe 1.2 ms → 23 µs</td><td class="n">0022</td></tr>
+<tr><td>fresh clock</td><td>nice 19</td><td>6–9% → ~1.5% of the CPU</td><td class="n">0023</td></tr>
+<tr><td>per-LLC BATCH, wakeup in the waker's CCX</td><td>L3 cache</td><td>fewer cross-CCX migrations</td><td class="n">0024</td></tr>
+<tr><td>packing at low load</td><td>energy</td><td>idle cores in deep sleep</td><td class="n">0025</td></tr>
+<tr><td>unknown tasks may preempt</td><td>new tasks</td><td>interactive p99 267 → 9 µs</td><td class="n">0026</td></tr>
+<tr><td>near-zero idle cost</td><td>idle power</td><td>level with EEVDF</td><td class="n">0027</td></tr>
+<tr><td>sync wakeups near the waker</td><td>light client/server</td><td>less energy per request</td><td class="n">0029</td></tr>
+<tr><td>light mixed tasks may preempt</td><td>games</td><td>steadier frames under load</td><td class="n">0030</td></tr>
+<tr><td>fan-out lag preemption</td><td>game loop</td><td>replay 24.5 → 18.3 s</td><td class="n">0032</td></tr>
+<tr><td>churn gate</td><td>streams of short tasks</td><td>share error 92% → 10%</td><td class="n">0035</td></tr>
+<tr><td>latency cap, exact nice</td><td>false interactives, fairness</td><td>no more 211,000 preemptions / 12 s</td><td class="n">0036</td></tr>
+</table></div>
+<p>The leads set aside (burst prediction, auto-tuning, learned policy, LAS, CoDel, preferred cores, cache spread, cp-loan…) stay in the code, disabled: see the <a href="#historique">Journal</a> and <code>docs/architecture.md</code>.</p>
+</section>
+
+<header class="chapter" id="ch-g-code"><div class="eyebrow">Level 3</div><h2 class="ch-title">Measure and read the code</h2><p class="lede">The instruments and their maths, the variants, the technologies, then the code in order.</p></header>
+
+<section id="g-mesure"><h2>How it is measured</h2>
+<ul>
+<li><b><code>wakeup-probe</code></b>: sleeps 1 ms ± 1 ms and measures the delay between timer expiry and resumption. The jitter avoids locking onto the tick. Over 10 s, ~6,660 samples: the p99.9 rests on the ~7 worst.</li>
+<li><b><code>synth-load</code></b>: labelled workloads (interactive, cpu-burn, io-disk, pingpong, rpc, media) with per-thread latency, and ground truth for the classifier.</li>
+<li><b><code>stress-ng --cpu</code></b>: the CPU-bound tasks and their throughput. <b><code>omn</code></b>: an external tracer (tracepoints, PMU) that confirms rankings.</li>
+</ul>
+<div class="formula">rounds : every configuration in every round, order rotated by one
+result : median of the rounds, with [min..max]
+noise  : significant difference ⇔ |Δ| > max(10%, (max − min) / median of either side)</div>
+<h3>The ranking score</h3>
+<div class="formula">rᵢ = EEVDF / config   (latency)        rᵢ = config / EEVDF   (throughput)
+rᵢ capped to [÷10, ×10]
+score = (Π rᵢ)^(1/12) = exp( mean of ln rᵢ )          EEVDF = 1</div>
+<p>The geometric mean treats "twice as good" and "half as good" symmetrically; the cap stops a single tail divided by 200 from deciding the ranking. Aegis: 2.23 (latency ×4.54, throughput ×1.09).</p>
+<h3>Fairness: Jain's index</h3>
+<div class="formula">J = (Σ xᵢ)² / (n × Σ xᵢ²)      1 = perfectly fair; 1/n = one task has everything</div>
+<p><b>The test ladder</b> (<code>docs/test-strategy.md</code>): Gate A + reproducer (2 min) → <code>quick.sh</code> (10 min) → confirmation (25 min) → full campaign (1 h 30) only to promote a change by ADR. Rule: no regression on the full campaign.</p>
+</section>
+
+<section id="g-variantes"><h2>The variants</h2>
+<div class="feat"><h4><code>eevdf-tune</code>: Aegis without sched_ext</h4><div class="meta">TUNE-01 · scheduler/userspace/src/tune.rs</div>
+<p>A daemon that reads <code>/proc</code>, classifies tasks every 2 × 100 ms with the same rules, and tunes EEVDF: a 500 µs slice for interactive tasks, <code>SCHED_BATCH</code> for cpu_bound ones. Nearly as good as Aegis on stable mixes (interactive p99 13.8 vs 10.3 µs), not on short tasks (build: 1,046 vs 40 µs): one decision per window, not per wakeup.</p></div>
+<div class="feat"><h4>KERN-01: the policy in the kernel</h4><div class="meta">docs/kernel/KERN-01.md</div>
+<p>Aegis's rules ported as EEVDF patches, 14 <i>sched features</i> (<code>AEGIS_CHURN</code>, <code>AEGIS_LATCAP</code>, <code>AEGIS_AUTOBG</code>, <code>AEGIS_PREEMPT_UNKNOWN</code>, <code>AEGIS_PREEMPT_MIXED</code>…) that can be switched one by one. In a VM: the same latency gains, client/server cost −0.6 to −1.4% instead of −3 to −4%. The cost came from sched_ext.</p></div>
+<div class="feat"><h4><code>linux-aegis</code>: the packaged kernel</h4><div class="meta">packaging/linux-aegis</div>
+<p>Linux 7.3.5 and the patches, with <code>CONFIG_SCHED_AEGIS_DEFAULT=y</code>: Aegis active from boot, without sched_ext.</p></div>
+</section>
+
+<section id="g-techno"><h2>Technologies</h2>
+<div class="tablewrap"><table>
+<tr><th>layer</th><th>technology</th><th>why</th></tr>
+<tr><td>policy</td><td>restricted C compiled to eBPF (clang), sched_ext, <code>scx_bpf_*</code> kfuncs, <code>bpf_timer</code>, task storage</td><td>in the kernel, verified, reloadable at run time</td></tr>
+<tr><td>portability</td><td>BTF, CO-RE, <code>vmlinux.h</code></td><td>one binary for several kernels</td></tr>
+<tr><td>loader</td><td>Rust, <code>libbpf-rs</code>, <code>clap</code>, <code>serde</code></td><td>memory safety, CLI, JSON (ADR 0005)</td></tr>
+<tr><td>test workloads</td><td>Rust (<code>workloads/</code>)</td><td>precise measurements, JSON output</td></tr>
+<tr><td>campaigns</td><td>bash, <code>scripts/devlock.sh</code></td><td>orchestration, build / measurement lock</td></tr>
+<tr><td>reports</td><td>Python (<code>*-report.py</code>)</td><td>every table regenerated from raw files</td></tr>
+<tr><td>VMs</td><td>QEMU/KVM, 9 distribution releases (15 targets), x86-64 and arm64</td><td>risk-free switch-all, patched kernels</td></tr>
+<tr><td>kernel</td><td>C patches to EEVDF, <code>makepkg</code></td><td>KERN-01, linux-aegis</td></tr>
+<tr><td>site</td><td>React 18 + htm</td><td>this site, bilingual</td></tr>
+</table></div>
+</section>
+
+<section id="g-depot"><h2>Repository map</h2>
+<div class="tablewrap"><table>
+<tr><th>directory</th><th>contents</th></tr>
+<tr><td><code>scheduler/bpf/</code></td><td><code>aegis.bpf.c</code> (policy, ~4,100 lines), <code>taskwin.bpf.h</code> (classifier), <code>intf.h</code>, <code>textbook.bpf.c</code> (9 textbook policies)</td></tr>
+<tr><td><code>scheduler/userspace/src/</code></td><td><code>main.rs</code> (options), <code>loader.rs</code>, <code>config.rs</code>, <code>counters.rs</code>, <code>autobg.rs</code>, <code>roles.rs</code>, <code>tune.rs</code>, <code>restart.rs</code></td></tr>
+<tr><td><code>workloads/</code></td><td><code>wakeup-probe</code>, <code>synth-load</code>, <code>scale-load</code></td></tr>
+<tr><td><code>benchmarks/scripts/</code></td><td>one campaign per phase and its <code>-report.py</code></td></tr>
+<tr><td><code>vm/</code></td><td>VM harness, <code>kfair/</code> (patched kernels), <code>bundle/</code> (portable bundle)</td></tr>
+<tr><td><code>scripts/</code></td><td><code>gate-a.sh</code>, <code>recover.sh</code>, <code>preflight.sh</code>, <code>devlock.sh</code></td></tr>
+<tr><td><code>docs/</code></td><td>one note per phase, <code>decisions/</code> (38 ADRs), <code>architecture.md</code>, <code>kernel/</code>, <code>paper/</code></td></tr>
+<tr><td><code>packaging/linux-aegis/</code></td><td>the kernel PKGBUILD</td></tr>
+</table></div>
+</section>
+
+<section id="g-code"><h2>A reading path through the code</h2>
+<p>In this order, each step builds on the previous one. Line numbers will be pinned to the <code>paper-v1</code> tag.</p>
+<ol>
+<li><b><code>aegis.bpf.c:4070</code></b>, <code>SCX_OPS_DEFINE</code>: the callback list, partial mode, the 5 s watchdog. The table of contents.</li>
+<li><b><code>taskwin.bpf.h</code></b> around line 160: <code>tw_ewma</code>, <code>tw_lg</code>, <code>tw_stay</code>, <code>tw_classify</code>. The classifier's formulas, as they are.</li>
+<li><b><code>aegis_running</code></b> (3508) and <b><code>aegis_stopping</code></b> (3670): how bursts and virtual time are counted.</li>
+<li><b><code>aegis_select_cpu</code></b> (2095): packing, previous CPU, sync wakeups.</li>
+<li><b><code>aegis_enqueue</code></b> (2797): special cases, preemption, queues, gates. The largest function.</li>
+<li><b><code>aegis_dispatch</code></b> (3094): fair-keep, LAT then BATCH, lat-burst.</li>
+<li><b><code>lat_timer_arm</code></b> (3330) and <b><code>lat_timer_cb</code></b> (3358): the 250 µs timer.</li>
+<li><b>The top of <code>aegis.bpf.c</code></b> (lines 1–500): every <code>const volatile</code> constant, each commented with its phase. The catalogue of options.</li>
+<li><b><code>main.rs</code></b>: the options and their values under <code>p10</code> (around line 880).</li>
+<li><b><code>loader.rs:767</code></b> <code>run</code>: preparation, loading, the one-second loop. Then <code>autobg.rs</code>.</li>
+<li><b><code>phase06.sh</code> + <code>phase06-report.py</code></b>: how a campaign runs and how its report is produced.</li>
+</ol>
+<p class="note"><b>Tip:</b> every option cites its phase in a comment. When a rule looks odd, the phase (<code>docs/phase-XX.md</code>) tells the problem that gave birth to it and the measurement that justified it.</p>
+</section>
+
+<section id="g-glossaire"><h2>Glossary</h2>
+<dl class="gl">
+<dt>ADR</dt><dd>Architecture Decision Record: a decision, its context and its evidence.</dd>
+<dt>BTF / CO-RE</dt><dd>Description of the kernel's types; a BPF program adapts to the kernel version at load time.</dd>
+<dt>CCX / LLC</dt><dd>A group of cores sharing an L3 cache. The Ryzen 3900X has 4, of 3 cores each.</dd>
+<dt>DSQ</dt><dd>Dispatch queue: a sched_ext task queue. One local per CPU; Aegis creates LAT and BATCH.</dd>
+<dt>EWMA</dt><dd>Exponential moving average: e ← e + α(x − e).</dd>
+<dt>Hog</dt><dd>A pure compute task (<code>stress-ng --cpu</code>) that saturates the machine.</dd>
+<dt>Lag</dt><dd>In EEVDF, what a task is owed relative to its fair share.</dd>
+<dt>p99, p99.9</dt><dd>99% (99.9%) of measurements are below: the worst cases, the ones you feel.</dd>
+<dt>Partial / switch-all</dt><dd>Only <code>SCHED_EXT</code> tasks, or every task.</dd>
+<dt>Preemption</dt><dd>Taking the CPU from a task before the end of its slice.</dd>
+<dt>Burst</dt><dd>Time spent on the CPU between two blocks.</dd>
+<dt>Slice</dt><dd>Maximum run time before the scheduler takes control back (10 ms in Aegis).</dd>
+<dt>Virtual time</dt><dd>CPU time divided by weight: orders tasks fairly.</dd>
+<dt>‰</dt><dd>Per mille, the unit of shares in the code: 150 ‰ = 15%.</dd>
+</dl>
+</section>
+</div>

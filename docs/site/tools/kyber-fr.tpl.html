@@ -1,0 +1,89 @@
+<div class="view" id="v-kyber" data-nav="Kyber" hidden>
+
+<header class="vhead"><div class="eyebrow">Étude de cas · bureau à distance Kyber · 3–4 décembre 2026</div><h1>Kyber sous charge, et le cas qui a amélioré Aegis</h1><p class="lede">Kyber diffuse un bureau : chaque image réveille une chaîne de threads (capture, encodage x264, QUIC, décodage, affichage). Sur un hôte occupé, chaque réveil attend un CPU. Mesuré de bout en bout, image par image : sous charge, Aegis divise plusieurs fois la latence des pires images d'une session Kyber. Un cas allait dans l'autre sens, à côté d'une compilation du noyau ; comprendre pourquoi a mené à une correction dans Aegis lui-même.</p></header>
+<div class="kpis">
+<a class="kpi" href="#k-loads"><span class="kv">÷{{X3}}</span><span class="kl">p99 capture → affichage, hôte saturé, 1080p60</span><span class="ks">EEVDF {{S3}} ms → Aegis {{A3}} ms</span></a>
+<a class="kpi" href="#k-loads"><span class="kv">±0</span><span class="kl">d'écart sur un hôte au repos</span><span class="ks">médiane 11,0 contre 11,2 ms : Aegis ne change rien quand il n'y a rien à arbitrer</span></a>
+<!--FX--><a class="kpi" href="#k-fix"><span class="kv">{{KOLD}} → {{KNEW}} ms</span><span class="kl">p99 à côté d'une compilation du noyau, avant et après la correction</span><span class="ks">EEVDF {{KEEV}} ms ; compilation inchangée ({{KBOLD}} → {{KBNEW}} s)</span></a><!--/FX-->
+</div>
+<details class="src"><summary>Méthode et sources</summary><p class="fine">Ryzen 9 3900X (12 cœurs / 24 threads), noyau 7.3.5, Kyber 0.29.0 compilé depuis les sources avec un correctif local de libtxproto (cadence de capture XCB sur Xvfb), Aegis commit 3c46fceb (campagne K4) et les options KYBER-01 (campagne de correction FX1). Médianes sur toutes les sessions et tous les passages ; K4 = 79 scénarios × 3 passages entrelacés × 70 s ; FX1 = 10 scénarios × 2 passages, EEVDF / Aegis / Aegis corrigé entrelacés.</p></details>
+
+<section id="k-setup"><h2>Le montage</h2>
+<p>Le côté hôte d'une session Kyber tourne dans un conteneur : un écran virtuel (Xvfb) avec un défilement déterministe à 60 images/s, <code>kycontroller</code> et <code>kyavserver</code> (encodage logiciel x264), à côté de la charge. Le client (<code>kyclient</code>, décodage et affichage) tourne sur 8 threads réservés avec la politique par défaut, comme une machine à part : sinon le décodeur logiciel du client devient le goulot. <code>kyclient --metrics</code> horodate chaque étape de chaque image ; la latence montrée va de la capture à l'affichage.</p>
+<p>Sous un scheduler sched_ext, Kyber <i>et</i> la charge tournent dessus (mode partiel, politique vérifiée pour chaque processus), comme dans le papier. Charges : repos, N/2, N et 2N tâches de calcul (stress-ng), une compilation du noyau (<code>make -j2N</code> en boucle), des rafales (2N threads actifs 30 % du temps), une pression mémoire + CPU, et quatre sessions Kyber simultanées. Flux : 1080p60, bureau immobile, 1440p et 4K. Côté hôte sur 4 à 16 threads ; Kyber et la charge dans le même cgroup, ou dans des cgroups séparés comme en déploiement réel.</p>
+</section>
+
+<section id="k-loads"><h2>Sept charges, une session en 1080p60</h2>
+<p>Côté hôte sur 16 threads. Au repos, tous les schedulers se valent. Dès que l'hôte est occupé, EEVDF laisse les images attendre derrière le calcul ; Aegis garde 99 % des images sous 19 ms et 59,7 à 59,8 images/s, et la charge garde 95 à 100 % de son débit. La compilation faisait exception : la médiane d'Aegis était la meilleure (17 contre 63 ms) mais sa queue était pire que celle d'EEVDF.</p>
+<div class="legend"><span><span class="sw" style="background:var(--s1)"></span>EEVDF (Linux par défaut)</span><span><span class="sw" style="background:var(--s2)"></span>Aegis</span><span><span class="sw" style="background:var(--s3)"></span>Aegis eevdf-tune</span><span><span class="sw" style="background:var(--s0)"></span>scx_rustland, scx_lavd</span></div>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-loads"></div>
+</section>
+
+<section id="k-cdf-s"><h2>Chaque image, pas seulement un percentile</h2>
+<p>Distribution de la latence capture → affichage de toutes les images affichées (3 passages réunis). Sur un hôte saturé, la moitié des images met plus de 30 ms sous EEVDF ; sous Aegis, 99 % arrivent en moins de 19 ms.</p>
+<div class="panel" id="k-cdf" style="max-width:620px"><div class="seg" role="group" aria-label="Charge"><button type="button" data-cdf="L3" aria-pressed="true">Hôte saturé</button><button type="button" data-cdf="L0" aria-pressed="false">Repos</button><button type="button" data-cdf="L4" aria-pressed="false">Compilation</button></div>
+<svg class="hb" role="img" aria-label="Distribution de la latence capture vers affichage, EEVDF contre Aegis" style="width:100%;height:230px;display:block;margin-top:10px"></svg>
+<div class="legend"><span><span class="sw" style="background:var(--s1)"></span>EEVDF</span><span><span class="sw" style="background:var(--s2)"></span>Aegis</span></div></div>
+</section>
+
+<section id="k-sizes"><h2>Même résultat de 4 à 16 threads, et en cgroups séparés</h2>
+<p>Hôte saturé (2N tâches de calcul), 1080p60. Au repos, égalité à toutes les tailles. La charge perd 2 à 3 % de débit sous Aegis, 11 % sur 4 threads.</p>
+<div class="legend"><span><span class="sw" style="background:var(--s1)"></span>EEVDF</span><span><span class="sw" style="background:var(--s2)"></span>Aegis</span></div>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-sizes"></div>
+</section>
+
+<header class="chapter" id="k-ch-fix"><div class="eyebrow">KYBER-01 · diagnostic et correction</div><h2 class="ch-title">Le cas qu'Aegis perdait</h2><p class="lede">À côté d'une compilation du noyau, et quand l'encodeur lui-même est lourd (1440p, quatre sessions), Aegis gardait la meilleure médiane mais sa queue était 1,3 à 2 fois pire que celle d'EEVDF, faite de saccades : 139 trous de plus de 50 ms par session pendant la compilation, contre 1 sous EEVDF. scx_rustland tenait ces cas.</p></header>
+<section id="k-weak"><h2>Avant la correction (campagne K4)</h2>
+<div class="legend"><span><span class="sw" style="background:var(--s1)"></span>EEVDF</span><span><span class="sw" style="background:var(--s2)"></span>Aegis</span><span><span class="sw" style="background:var(--s0)"></span>scx_rustland</span></div>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-weak"></div>
+</section>
+
+<section id="k-diag"><h2>Le diagnostic : deux fausses pistes, puis la mesure</h2>
+<p>Les premières hypothèses : Aegis prenait l'encodeur de Kyber pour une tâche de calcul, ou les nouveaux processus de la compilation, pas encore classés, le préemptaient. Relever la classe de chaque thread Kyber pendant la compilation a démenti les deux : les threads x264 et de capture restent <b>interactifs</b>, et les <code>cc1</code> de la compilation sont classés <b>cpu_bound</b> 76 % du temps, donc préemptables.</p>
+<p>Ce qu'ont montré les attentes de chaque thread : deux threads d'encodage de <code>kyavserver</code> (environ 35 % de CPU chacun, classe <b>mixed</b>) attendaient jusqu'à 34–40 ms d'un coup pendant la compilation, contre 0,2 ms sur un hôte saturé. Chaque nouveau <code>cc1</code> passe ses 300 premières ms sans classe, et une tâche sans classe passe par la file rapide d'Aegis, devant le travail mixed. Avec 32 compilations qui redémarrent sans cesse, cette file n'était jamais vide.</p>
+<p>Aegis avait déjà une règle pour ce cas précis (FAIR-E, ADR 0035) : quand les tâches sans classe consomment plus de 15 % de la machine, celles qui calculent longtemps d'affilée passent dans la file normale. Elle ne s'est jamais déclenchée ici, car la part était mesurée par rapport à <b>toute la machine</b> (24 threads), et une compilation limitée à 16 d'entre eux reste vers 14 %. Une compilation dans un conteneur, un cpuset ou sur un hôte partagé échappe à la règle de la même façon.</p>
+<div class="note"><b>La correction (KYBER-01, par défaut depuis le 4 décembre, ADR 0038) :</b> <code>--churn-ext-share</code> mesure la part par rapport au temps CPU des tâches qu'Aegis gère vraiment, et non à la capacité de la machine, avec une hystérésis (la règle reste active 2 s sous le seuil, la part d'une compilation oscille entre deux fichiers) et un seuil de 4 % (<code>--unknown-churn-pm 40</code>). Aucun mécanisme nouveau : une règle existante, mesurée sur la bonne base.</div>
+</section>
+
+<section id="k-fix"><h2>Après la correction (campagne FX1)</h2>
+<p>EEVDF, Aegis et Aegis corrigé, entrelacés dans la même séance, 2 passages.</p>
+<!--FX--><div class="legend"><span><span class="sw" style="background:var(--s1)"></span>EEVDF</span><span><span class="sw" style="background:var(--s2)"></span>Aegis</span><span><span class="sw" style="background:var(--s3)"></span>Aegis corrigé</span></div>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-fix"></div>
+<p>{{T_FIX}}</p>
+<h3>Pas de régression là où Aegis gagnait déjà</h3>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-won"></div>
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));margin-bottom:14px" id="kg-cost"></div>
+<!--/FX--><!--PENDING--><p class="note">La campagne FX1 (EEVDF, Aegis et Aegis corrigé entrelacés, 2 passages) est en cours ; ses résultats apparaîtront ici.</p><!--/PENDING-->
+</section>
+
+<section id="k-remote"><h2>Un vrai client distant, sur un autre site</h2>
+<p>Le client Kyber tournait dans une VM Linux sur un autre site (42 Paris), le côté hôte sur le Ryzen à la maison, à travers le réseau. Une session en 1080p60, 2 rounds par scheduler, entrelacés (campagne VM1, 4 décembre). Le trafic passait par un relais Tailscale à Paris.</p>
+<div class="tablewrap"><table><thead><tr><th>Charge</th><th>images/s EEVDF</th><th>Aegis</th><th>rustland</th><th>saccades EEVDF</th><th>Aegis</th><th>rustland</th></tr></thead><tbody>
+<tr><td>Repos</td><td>58,9</td><td>58,7</td><td>58,9</td><td>46</td><td>40</td><td>30</td></tr>
+<tr><td>Saturé</td><td>52,1</td><td><b>58,8</b></td><td>57,3</td><td>106</td><td><b>40</b></td><td>52</td></tr>
+<tr><td>Compilation</td><td>52,8</td><td><b>58,6</b></td><td>57,1</td><td>95</td><td><b>35</b></td><td>55</td></tr>
+<tr><td>Rafales</td><td>57,2</td><td><b>59,0</b></td><td>57,9</td><td>68</td><td>33</td><td>34</td></tr>
+</tbody></table></div>
+<p>Sous charge, Aegis garde le flux à environ 59 images/s, avec 2 à 3 fois moins de saccades qu'EEVDF. Sur l'hôte, les images attendent environ 1 ms avant l'encodage sous Aegis, contre 26 à 29 ms sous EEVDF, comme en local. Au repos, les trois sont à égalité, et les saccades restantes viennent du réseau.</p>
+<p class="fine">La latence de bout en bout n'est pas comparée : le relais ajoutait 30 à 690 ms de file réseau selon le round, bien plus que tout écart entre schedulers. Médianes de 2 rounds, saccades = trous de plus de 50 ms par session. Le client MacBook a été essayé d'abord, mais il ne remonte pas les étapes côté client. Un chemin direct, sans relais, reste à mesurer.</p>
+</section>
+<section id="k-lesson"><h2>Pourquoi tester Aegis sur le programme d'un autre</h2>
+<p>Les benchmarks sont écrits par l'auteur du scheduler, et ils testent ce à quoi l'auteur a déjà pensé. Un vrai programme apporte sa propre forme : ici, un encodeur vidéo dont les threads sont entre interactif et calcul, à côté d'une compilation dont les tâches vivent moins longtemps que le temps d'observation du classifieur, sur une partie de la machine seulement. Aucune charge du papier n'avait cette combinaison. Tester Kyber n'a pas seulement mesuré Aegis : cela a trouvé un angle mort dans l'une de ses règles, et la mesure qui l'a corrigé. Chaque nouveau programme testé ainsi est une chance de trouver le suivant.</p>
+</section>
+
+<section id="k-refs"><h2>Les autres schedulers sched_ext</h2>
+<div class="tablewrap"><table><thead><tr><th>Scheduler</th><th>p99 saturé</th><th>p99 compilation</th><th>p99 rafales</th><th>p99 4 sessions</th><th>Bilan</th></tr></thead><tbody>
+{{REFTAB}}
+</tbody></table></div>
+<p class="fine">ms, campagne K4, avant la correction. scx_rusty s'est arrêté de lui-même (« Expected nonzero load transfer ») dans 9 de ses 15 cellules ; ces cellules sont exclues, pas comptées comme du rusty.</p>
+</section>
+
+<section id="k-limits"><h2>Limites</h2>
+<ul><li>Encodage logiciel x264 ; écran virtuel (Xvfb), sans écran réel ni vsync ; client et serveur sur la même machine, sans réseau, sauf le test distant ci-dessus (une session, à travers un relais).</li>
+<li>Une seule machine (Ryzen 9 3900X), Linux seulement ; Aegis demande sched_ext (noyau 6.12 ou plus) et root.</li>
+<li>Kyber 0.29.0 avec un correctif local de libtxproto (sans lui, la capture XCB tourne à 364 images/s sur Xvfb) ; capture plafonnée à 60 images/s, donc pas de test à 120 images/s.</li>
+<li>3 passages (K4) et 2 passages (FX1) par scénario ; les écarts de moins de 10 % ne sont pas interprétés.</li>
+<li>La correction est devenue le réglage par défaut après l'échelle complète de non-régression (matrice d'équité, micro-benchmarks, 9 applications, serveur, jeu : dans le bruit ; ADR 0038).</li>
+<li>Le cas 4 sessions a une autre cause : l'hôte capture 59 images/s par session, en affiche 25 et jette le reste, et Aegis donne la priorité aux 16 threads légers de conversion d'image de chaque session devant l'encodeur qui limite le débit. Retirer cette priorité à tout thread au-delà de 10 % de CPU (<code>--lat-cpu-cap 100 --lat-cap-gate-pm 0</code>) règle le cas (p99 176 ms, EEVDF 242 ; 42 images/s, EEVDF 32) mais coûte 80 % de débit à une chaîne de service : cela reste une option pour un hôte dédié au streaming (KYBER-02).</li></ul>
+</section>
+</div>

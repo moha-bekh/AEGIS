@@ -1,0 +1,6 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# Phase 31: C1d switch-all residual, kthread boost on/off (docs/phase-31.md 9).
+p10-sw-conform-a switchall p10 conform 0
+nkb-sw-conform-a switchall p10+nkb conform 0
+p10-sw-conform-b switchall p10 conform 0
+nkb-sw-conform-b switchall p10+nkb conform 0

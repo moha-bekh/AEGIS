@@ -1,0 +1,7 @@
+# In-game Aegis variants (deck-game-power.sh --variants); p10 on 8 CPUs packs to 2 by default.
+eevdf
+p10
+pack0   --pack 0
+pack4   --pack 4
+nopre   --no-preempt
+nosmt   --no-smt

@@ -1,0 +1,897 @@
+From 730a17c002fb85e4586e8a1ff9fbd85188c119f2 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 06:55:33 +0100
+Subject: [PATCH 1/6] sched/fair: Add the Aegis adaptive latency policy behind
+ SCHED_FEAT(AEGIS_*)
+
+Port the core of the Aegis sched_ext scheduler (profile p10) into the
+fair class, to compare the policy with EEVDF without the sched_ext/BPF
+mechanism, on the same kernel binary.
+
+A per-task classifier (100 ms windows of CPU, blocked and wakeup activity,
+duration-weighted EWMAs, burst in log scale, rules with hysteresis; integer
+arithmetic identical to the BPF version) sorts tasks into interactive,
+sleepy/IO, cpu_bound and mixed. The policy then works inside EEVDF:
+
+  AEGIS_CLASSIFY   feed the classifier (prerequisite of the others)
+  AEGIS_LAT_SLICE  latency classes and unclassified tasks request a short
+                   slice (aegis_lat_slice_ns): earlier virtual deadline
+  AEGIS_PREEMPT    an eligible waking latency task preempts a cpu_bound task
+  AEGIS_VICTIM     with no idle CPU, a waking latency task is sent to a CPU
+                   running a cpu_bound task (per-CPU claim)
+  AEGIS_TICK       at the tick, a non-latency task loses its slice protection
+                   if the unprotected pick is a latency task
+  AEGIS_LAT_TIMER  same check aegis_lat_timer_ns after a latency wakeup that
+                   did not preempt (per-CPU hrtimer)
+  AEGIS_HEAD       light sleepers (CPU share <= aegis_head_pm) wake with
+                   lag >= 0 and a deadline at the head of the queue
+  AEGIS_SYNC       honour WF_SYNC only from latency wakers or wakers that
+                   learned to block within aegis_sync_ns of their sync wakeups
+  AEGIS_KTHREAD    an eligible waking per-CPU kthread preempts its CPU
+
+Lag and eligibility are otherwise untouched: EEVDF's fairness replaces the
+anti-starvation rules of the sched_ext version. All features default to off,
+which leaves EEVDF unchanged. Tunables and counters live in
+/sys/kernel/debug/sched/aegis_*; /proc/<pid>/sched shows the class.
+
+Experimental (Aegis project, phase 28); tested in QEMU/KVM only.
+---
+ include/linux/sched.h   |  32 +++
+ kernel/sched/core.c     |   1 +
+ kernel/sched/debug.c    |  19 ++
+ kernel/sched/fair.c     | 562 +++++++++++++++++++++++++++++++++++++++-
+ kernel/sched/features.h |  22 ++
+ kernel/sched/sched.h    |   5 +
+ 6 files changed, 634 insertions(+), 7 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 78bfc0e32..95e0f635b 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -618,6 +618,37 @@ struct sched_entity {
+ 	struct sched_avg		avg;
+ };
+ 
++/*
++ * Aegis behaviour classifier state (kernel/sched/fair.c, SCHED_FEAT(AEGIS_*)): per-task
++ * windows of CPU, blocked and wakeup activity, smoothed into class decisions.
++ */
++struct sched_aegis {
++	u64				win_start;	/* start of the current window */
++	u64				w_cpu;		/* CPU time in the window */
++	u64				w_blk_s;	/* S-blocked time in the window */
++	u64				w_blk_d;	/* D-blocked time in the window */
++	u64				w_burst_sum;	/* completed bursts in the window */
++	u32				w_wakeups;
++	u32				w_bursts;
++	u64				burst_acc;	/* CPU time since the last block */
++	u64				sum_in;		/* se.sum_exec_runtime at switch-in */
++	u64				t_block;	/* time of the last block, 0: none */
++	u64				obs_ns;		/* observed time */
++	u64				pending_ns;	/* time the candidate class differed */
++	u64				sync_stamp;	/* last unresolved WF_SYNC wakeup done */
++	u32				e_cpu;		/* smoothed CPU share, permille */
++	u32				e_wake;		/* smoothed wakeups per second */
++	u32				e_lburst;	/* smoothed 1000*log2(burst us) */
++	u32				e_blk;		/* smoothed blocked share, permille */
++	u32				e_dfrac;	/* smoothed D share of blocked, permille */
++	u16				sync_score;	/* EWMA of "blocked soon after", /1024 */
++	u16				sync_n;
++	u8				cls;
++	u8				cls_init;
++	u8				on_cpu;
++	u8				block_d;
++};
++
+ struct sched_rt_entity {
+ 	struct list_head		run_list;
+ 	unsigned long			timeout;
+@@ -887,6 +918,7 @@ struct task_struct {
+ 	unsigned int			rt_priority;
+ 
+ 	struct sched_entity		se;
++	struct sched_aegis		aegis;
+ 	struct sched_rt_entity		rt;
+ 	struct sched_dl_entity		dl;
+ 	struct sched_dl_entity		*dl_server;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 1754d9f95..333fed54c 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4596,6 +4596,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.vlag			= 0;
+ 	p->se.rel_deadline		= 0;
+ 	INIT_LIST_HEAD(&p->se.group_node);
++	memset(&p->aegis, 0, sizeof(p->aegis));
+ 
+ 	/* A delayed task cannot be in clone(). */
+ 	WARN_ON_ONCE(p->se.sched_delayed);
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 72236db67..53b50d656 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -708,6 +708,12 @@ static const struct file_operations sched_cgroup_fops = {
+ 	.release	= single_release,
+ };
+ #endif
++static int aegis_stats_seq_show(struct seq_file *m, void *v)
++{
++	aegis_stats_show(m);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(aegis_stats_seq);
+ 
+ static __init int sched_init_debug(void)
+ {
+@@ -722,6 +728,13 @@ static __init int sched_init_debug(void)
+ #endif
+ 
+ 	debugfs_create_u32("base_slice_ns", 0644, debugfs_sched, &sysctl_sched_base_slice);
++	debugfs_create_u32("aegis_lat_slice_ns", 0644, debugfs_sched,
++			   &sysctl_sched_aegis_lat_slice);
++	debugfs_create_u32("aegis_lat_timer_ns", 0644, debugfs_sched,
++			   &sysctl_sched_aegis_lat_timer);
++	debugfs_create_u32("aegis_head_pm", 0644, debugfs_sched, &sysctl_sched_aegis_head_pm);
++	debugfs_create_u32("aegis_sync_ns", 0644, debugfs_sched, &sysctl_sched_aegis_sync_ns);
++	debugfs_create_file("aegis_stats", 0444, debugfs_sched, NULL, &aegis_stats_seq_fops);
+ 
+ 	debugfs_create_u32("latency_warn_ms", 0644, debugfs_sched, &sysctl_resched_latency_warn_ms);
+ 	debugfs_create_u32("latency_warn_once", 0644, debugfs_sched, &sysctl_resched_latency_warn_once);
+@@ -1424,6 +1437,12 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
+ 	nr_switches = p->nvcsw + p->nivcsw;
+ 
+ 	P(se.nr_migrations);
++	P(aegis.cls);
++	P(aegis.e_cpu);
++	P(aegis.e_wake);
++	P(aegis.e_lburst);
++	P(aegis.e_blk);
++	P(aegis.e_dfrac);
+ 
+ 	if (schedstat_enabled()) {
+ 		u64 avg_atom, avg_per_cpu;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 913630c0b..fb47333d5 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -1265,6 +1265,329 @@ struct sched_entity *__pick_last_entity(struct cfs_rq *cfs_rq)
+ 	return __node_2_se(last);
+ }
+ 
++/**************************************************************
++ * Aegis: adaptive latency policy, ported from the Aegis sched_ext scheduler.
++ *
++ * A per-task classifier (windows of CPU, blocked and wakeup activity smoothed by EWMAs, with
++ * hysteresis) sorts tasks into latency classes (interactive, sleepy/IO), cpu_bound and mixed.
++ * The policy then works inside EEVDF: latency tasks request short slices (earlier virtual
++ * deadlines), preempt cpu_bound tasks on wakeup, look for a cpu_bound CPU when no CPU is idle,
++ * and a waiting latency task bounds the slice of a non-latency task (tick and timer). Lag and
++ * eligibility are left untouched except for light sleepers, so EEVDF's fairness bound replaces
++ * the anti-starvation rules of the sched_ext version. Every mechanism is a SCHED_FEAT(AEGIS_*),
++ * all off by default.
++ */
++enum aegis_class {
++	AEGIS_UNKNOWN,
++	AEGIS_INTERACTIVE,
++	AEGIS_CPU_BOUND,
++	AEGIS_SLEEPY_IO,
++	AEGIS_MIXED,
++};
++
++__read_mostly unsigned int sysctl_sched_aegis_lat_slice = 100000ULL;	/* ns */
++__read_mostly unsigned int sysctl_sched_aegis_lat_timer = 250000ULL;	/* ns */
++__read_mostly unsigned int sysctl_sched_aegis_head_pm = 30;		/* permille */
++__read_mostly unsigned int sysctl_sched_aegis_sync_ns = 50000ULL;	/* ns */
++
++#define AEGIS_WIN_NS	(100 * NSEC_PER_MSEC)	/* classifier window */
++#define AEGIS_ALPHA	500			/* EWMA weight of a full window, permille */
++#define AEGIS_CAP	10000000ULL		/* cap of wakeups/s and burst (us) */
++#define AEGIS_LG_2MS	10953			/* aegis_lg(2000 us) */
++#define AEGIS_LG_4MS	11953
++#define AEGIS_LG_5MS	12220
++
++enum aegis_stat {
++	AEGIS_ST_WINDOWS,	/* classifier windows closed */
++	AEGIS_ST_PREEMPT,	/* wakeup preemptions forced (AEGIS_PREEMPT, AEGIS_KTHREAD) */
++	AEGIS_ST_VICTIM,	/* wakeups sent to a cpu_bound CPU (AEGIS_VICTIM) */
++	AEGIS_ST_TICK,		/* slices ended at the tick (AEGIS_TICK) */
++	AEGIS_ST_TIMER_ARM,	/* LAT timers armed (AEGIS_LAT_TIMER) */
++	AEGIS_ST_TIMER_END,	/* slices ended by the LAT timer */
++	AEGIS_ST_HEAD,		/* light sleepers placed at the head (AEGIS_HEAD) */
++	AEGIS_ST_SYNC_STRIP,	/* WF_SYNC hints ignored (AEGIS_SYNC) */
++	AEGIS_ST_SYNC_KEEP,	/* WF_SYNC hints honoured */
++	AEGIS_ST_INELIGIBLE,	/* forced preemption skipped: wakee not eligible */
++	AEGIS_ST_LAT_WAIT,	/* latency-class wakeups that did not preempt */
++	AEGIS_NR_STATS,
++};
++
++static const char * const aegis_stat_names[AEGIS_NR_STATS] = {
++	"windows", "preempt", "victim", "tick", "timer_arm", "timer_end", "head",
++	"sync_strip", "sync_keep", "ineligible", "lat_wait",
++};
++
++struct aegis_cpu {
++	u8		cls;		/* class of the fair task running here */
++	int		claimed;	/* a latency wakeup already targets this CPU */
++	int		cpu;
++	struct hrtimer	timer;		/* AEGIS_LAT_TIMER */
++	unsigned long	stat[AEGIS_NR_STATS];
++};
++
++static DEFINE_PER_CPU(struct aegis_cpu, aegis_cpu);
++
++#define aegis_stat_inc(i)	this_cpu_inc(aegis_cpu.stat[i])
++
++void aegis_stats_show(struct seq_file *m)
++{
++	int i, cpu;
++
++	for (i = 0; i < AEGIS_NR_STATS; i++) {
++		unsigned long sum = 0;
++
++		for_each_possible_cpu(cpu)
++			sum += per_cpu(aegis_cpu.stat[i], cpu);
++		seq_printf(m, "%s %lu\n", aegis_stat_names[i], sum);
++	}
++}
++
++static inline u8 aegis_cls(struct task_struct *p)
++{
++	return READ_ONCE(p->aegis.cls);
++}
++
++static inline bool aegis_lat(u8 c)
++{
++	return c == AEGIS_INTERACTIVE || c == AEGIS_SLEEPY_IO;
++}
++
++/* What the sched_ext version queues in its LAT DSQ: latency classes and unclassified tasks */
++static inline bool aegis_lat_queue(u8 c)
++{
++	return aegis_lat(c) || c == AEGIS_UNKNOWN;
++}
++
++/* 1000*log2(x), piecewise linear between powers of two */
++static u32 aegis_lg(u64 x)
++{
++	u32 k;
++
++	if (!x)
++		return 0;
++	k = ilog2(x);
++	return 1000 * k + (u32)((1000 * (x - (1ULL << k))) >> k);
++}
++
++static u32 aegis_ewma(u32 e, u64 x, u64 a)
++{
++	if (x >= e)
++		return e + div_u64((x - e) * a, 1000);
++	return e - div_u64((e - x) * a, 1000);
++}
++
++static bool aegis_stay(struct sched_aegis *a)
++{
++	switch (a->cls) {
++	case AEGIS_CPU_BOUND:
++		return a->e_cpu >= 500 && a->e_lburst >= AEGIS_LG_2MS;
++	case AEGIS_INTERACTIVE:
++		return a->e_lburst <= AEGIS_LG_4MS && a->e_wake >= 10;
++	case AEGIS_SLEEPY_IO:
++		return (a->e_blk >= 200 && a->e_dfrac >= 300) ||
++		       (a->e_blk >= 400 && a->e_wake < 40);
++	default:
++		return false;
++	}
++}
++
++/* Close a window of length @d: update the EWMAs, then the class (rules and hysteresis) */
++static void aegis_classify(struct sched_aegis *a, u64 d)
++{
++	u64 blk = a->w_blk_s + a->w_blk_d, own = a->w_cpu + blk;
++	u64 x_cpu, x_wake, x_burst, x_blk, x_dfrac, nb, alpha;
++	u8 cand;
++
++	d = max(d, 1ULL);
++	x_cpu = own ? min(1000ULL, div64_u64(a->w_cpu * 1000, own)) : 0;
++	x_wake = min(AEGIS_CAP, div64_u64((u64)a->w_wakeups * NSEC_PER_SEC, d));
++	nb = a->w_bursts + (a->burst_acc ? 1 : 0);	/* the open burst counts as one */
++	x_burst = nb ? div64_u64(a->w_burst_sum + a->burst_acc, nb * 1000) : 0;
++	x_burst = aegis_lg(min(AEGIS_CAP, x_burst));
++	x_blk = own ? min(1000ULL, div64_u64(blk * 1000, own)) : 0;
++	x_dfrac = blk ? div64_u64(a->w_blk_d * 1000, blk) : 0;
++
++	if (!own && a->cls_init) {	/* only waited: no information on the shares */
++		x_cpu = a->e_cpu;
++		x_blk = a->e_blk;
++	}
++	if (!a->cls_init) {
++		a->e_cpu = x_cpu;
++		a->e_wake = x_wake;
++		a->e_lburst = x_burst;
++		a->e_blk = x_blk;
++		a->e_dfrac = x_dfrac;
++		a->cls_init = 1;
++	} else {
++		alpha = min(1000ULL, div64_u64(AEGIS_ALPHA * d, AEGIS_WIN_NS));
++		a->e_cpu = aegis_ewma(a->e_cpu, x_cpu, alpha);
++		a->e_wake = aegis_ewma(a->e_wake, x_wake, alpha);
++		a->e_lburst = aegis_ewma(a->e_lburst, x_burst, alpha);
++		a->e_blk = aegis_ewma(a->e_blk, x_blk, alpha);
++		a->e_dfrac = aegis_ewma(a->e_dfrac, x_dfrac, alpha);
++	}
++	a->obs_ns += d;
++
++	if (aegis_stay(a))
++		cand = a->cls;
++	else if (a->e_blk >= 300 && a->e_dfrac >= 500)
++		cand = AEGIS_SLEEPY_IO;
++	else if (a->e_cpu >= 700 && a->e_lburst >= AEGIS_LG_5MS)
++		cand = AEGIS_CPU_BOUND;
++	else if (a->e_lburst <= AEGIS_LG_2MS && a->e_wake >= 20)
++		cand = AEGIS_INTERACTIVE;
++	else if (a->e_blk >= 500 && a->e_wake < 20)
++		cand = AEGIS_SLEEPY_IO;
++	else
++		cand = AEGIS_MIXED;
++
++	if (a->obs_ns < 3 * AEGIS_WIN_NS) {
++		WRITE_ONCE(a->cls, AEGIS_UNKNOWN);
++		a->pending_ns = 0;
++	} else if (a->cls == AEGIS_UNKNOWN || cand == a->cls) {
++		WRITE_ONCE(a->cls, cand);
++		a->pending_ns = 0;
++	} else {
++		/* confirmation by time: two windows' worth */
++		a->pending_ns += d;
++		if (a->pending_ns >= 2 * AEGIS_WIN_NS) {
++			WRITE_ONCE(a->cls, cand);
++			a->pending_ns = 0;
++		}
++	}
++	aegis_stat_inc(AEGIS_ST_WINDOWS);
++}
++
++/* Charge the CPU time of a task on CPU since its switch-in (or the last charge) */
++static void aegis_charge(struct task_struct *p)
++{
++	struct sched_aegis *a = &p->aegis;
++	u64 sum = p->se.sum_exec_runtime;
++
++	if (a->on_cpu && sum > a->sum_in) {
++		a->w_cpu += sum - a->sum_in;
++		a->burst_acc += sum - a->sum_in;
++		a->sum_in = sum;
++	}
++}
++
++/* Roll the window of @p if it has elapsed (at any event of the task, and at the tick) */
++static void aegis_roll(struct task_struct *p, u64 now)
++{
++	struct sched_aegis *a = &p->aegis;
++
++	if (!a->win_start) {
++		a->win_start = now;
++		return;
++	}
++	if ((s64)(now - a->win_start) < AEGIS_WIN_NS)
++		return;
++	aegis_charge(p);
++	aegis_classify(a, now - a->win_start);
++	a->win_start = now;
++	a->w_cpu = a->w_blk_s = a->w_blk_d = a->w_burst_sum = 0;
++	a->w_wakeups = a->w_bursts = 0;
++}
++
++static void aegis_wakeup(struct task_struct *p)
++{
++	struct sched_aegis *a = &p->aegis;
++	u64 now = local_clock();
++
++	aegis_roll(p, now);
++	if (a->on_cpu)		/* woken before it even left the CPU */
++		return;
++	if (a->t_block) {
++		s64 d = now - a->t_block;
++
++		if (d > 0) {
++			if (a->block_d)
++				a->w_blk_d += d;
++			else
++				a->w_blk_s += d;
++		}
++		a->t_block = 0;
++	}
++	a->w_wakeups++;
++}
++
++static void aegis_sync_update(struct sched_aegis *a, bool hit)
++{
++	int sc = a->sync_score;
++
++	sc += ((hit ? 1024 : 0) - sc) / 8;
++	a->sync_score = sc;
++	if (a->sync_n < U16_MAX)
++		a->sync_n++;
++	a->sync_stamp = 0;
++}
++
++static void aegis_switch_in(struct rq *rq, struct task_struct *p)
++{
++	struct aegis_cpu *ac = per_cpu_ptr(&aegis_cpu, cpu_of(rq));
++	struct sched_aegis *a = &p->aegis;
++
++	aegis_roll(p, local_clock());
++	a->t_block = 0;
++	a->on_cpu = 1;
++	a->sum_in = p->se.sum_exec_runtime;
++	WRITE_ONCE(ac->cls, a->cls);
++	WRITE_ONCE(ac->claimed, 0);
++}
++
++static void aegis_switch_out(struct rq *rq, struct task_struct *p)
++{
++	struct aegis_cpu *ac = per_cpu_ptr(&aegis_cpu, cpu_of(rq));
++	struct sched_aegis *a = &p->aegis;
++	bool blocked = !task_on_rq_queued(p) || p->se.sched_delayed;
++	u64 now = local_clock();
++
++	WRITE_ONCE(ac->cls, AEGIS_UNKNOWN);
++	WRITE_ONCE(ac->claimed, 0);
++	aegis_roll(p, now);
++	aegis_charge(p);
++	a->on_cpu = 0;
++	if (blocked) {
++		unsigned int state = READ_ONCE(p->__state);
++
++		a->w_bursts++;
++		a->w_burst_sum += a->burst_acc;
++		a->burst_acc = 0;
++		a->t_block = now;
++		a->block_d = (state & TASK_UNINTERRUPTIBLE) && !(state & TASK_NOLOAD);
++	}
++	if (a->sync_stamp) {
++		u64 d = now - a->sync_stamp;
++
++		if (blocked)
++			aegis_sync_update(a, d <= sysctl_sched_aegis_sync_ns);
++		else if (d > sysctl_sched_aegis_sync_ns)
++			aegis_sync_update(a, false);
++	}
++}
++
++/* B: request size of @se; latency classes ask for a short one, i.e. an earlier deadline */
++static inline u64 aegis_slice(struct sched_entity *se)
++{
++	u64 base = sysctl_sched_base_slice;
++
++	if (sched_feat(AEGIS_LAT_SLICE) && entity_is_task(se) &&
++	    aegis_lat_queue(aegis_cls(task_of(se))))
++		return clamp_t(u64, sysctl_sched_aegis_lat_slice, 50000, base);
++	return base;
++}
++
++/* Light sleeper: CPU share of its own (running + blocked) time <= aegis_head_pm */
++static inline bool aegis_light(struct sched_entity *se)
++{
++	struct task_struct *p;
++
++	if (!sched_feat(AEGIS_HEAD) || !entity_is_task(se))
++		return false;
++	p = task_of(se);
++	return p->aegis.cls_init && p->aegis.e_cpu <= sysctl_sched_aegis_head_pm;
++}
++
+ /**************************************************************
+  * Scheduling class statistics methods:
+  */
+@@ -1297,7 +1620,7 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 	 * sysctl_sched_base_slice.
+ 	 */
+ 	if (!se->custom_slice)
+-		se->slice = sysctl_sched_base_slice;
++		se->slice = aegis_slice(se);
+ 
+ 	/*
+ 	 * EEVDF: vd_i = ve_i + r_i / w_i
+@@ -6391,7 +6714,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	s64 lag = 0;
+ 
+ 	if (!se->custom_slice)
+-		se->slice = sysctl_sched_base_slice;
++		se->slice = aegis_slice(se);
+ 	vslice = calc_delta_fair(se->slice, se);
+ 
+ 	if (flags & ENQUEUE_QUEUED)
+@@ -6505,6 +6828,9 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 			update_zero = true;
+ 	}
+ 
++	/* AEGIS_HEAD: a light sleeper wakes without negative lag */
++	if ((flags & ENQUEUE_WAKEUP) && lag < 0 && aegis_light(se))
++		lag = 0;
+ 	se->vruntime = vruntime - lag;
+ 
+ 	if (update_zero)
+@@ -6528,6 +6854,15 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	 * EEVDF: vd_i = ve_i + r_i/w_i
+ 	 */
+ 	se->deadline = se->vruntime + vslice;
++
++	/* AEGIS_HEAD: ... and its deadline is not after the earliest queued one */
++	if ((flags & ENQUEUE_WAKEUP) && aegis_light(se)) {
++		struct sched_entity *first = __pick_first_entity(cfs_rq);
++
++		if (first && vruntime_cmp(first->deadline, "<=", se->deadline))
++			se->deadline = max_vruntime(se->vruntime, first->deadline - 1);
++		aegis_stat_inc(AEGIS_ST_HEAD);
++	}
+ }
+ 
+ static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
+@@ -8145,11 +8480,11 @@ requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 	WARN_ON_ONCE(!se->sched_delayed);
+ 	WARN_ON_ONCE(!se->on_rq);
+ 
+-	if (update_entity_lag(cfs_rq, se)) {
++	if (update_entity_lag(cfs_rq, se) || (se->vlag < 0 && aegis_light(se))) {
+ 		cfs_rq->h_nr_queued--;
+ 		if (se != cfs_rq->curr)
+ 			__dequeue_entity(cfs_rq, se);
+-		place_entity(cfs_rq, se, 0);
++		place_entity(cfs_rq, se, ENQUEUE_WAKEUP);
+ 		if (se != cfs_rq->curr)
+ 			__enqueue_entity(cfs_rq, se);
+ 		cfs_rq->h_nr_queued++;
+@@ -8222,6 +8557,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	unsigned long weight;
+ 	bool curr;
+ 
++	if (sched_feat(AEGIS_CLASSIFY) && (flags & (ENQUEUE_WAKEUP | ENQUEUE_DELAYED)))
++		aegis_wakeup(p);
++
+ 	if (task_is_throttled(p) && enqueue_throttled_task(p))
+ 		return;
+ 
+@@ -9914,6 +10252,172 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+ 	return target;
+ }
+ 
++/*
++ * Aegis sync wakeups (AEGIS_SYNC): WF_SYNC lets wake_affine() stack the wakee on the waker's
++ * CPU. Honour it from latency-class wakers, and from wakers that learned (EWMA over at least 4
++ * resolved samples, >= 3/4) to block within aegis_sync_ns of their sync wakeups.
++ */
++static bool aegis_sync_keep(struct task_struct *waker)
++{
++	struct sched_aegis *a = &waker->aegis;
++	bool keep = aegis_lat(a->cls);
++
++	if (a->sync_stamp)	/* woke again without blocking: a miss */
++		aegis_sync_update(a, false);
++	a->sync_stamp = local_clock() | 1;
++	if (a->sync_n >= 4)
++		keep = a->sync_score >= 768;
++	aegis_stat_inc(keep ? AEGIS_ST_SYNC_KEEP : AEGIS_ST_SYNC_STRIP);
++	return keep;
++}
++
++/* Claim @cpu as the preemption victim of @p if it runs a cpu_bound task */
++static bool aegis_claim(struct task_struct *p, int cpu)
++{
++	struct aegis_cpu *ac = per_cpu_ptr(&aegis_cpu, cpu);
++
++	if (READ_ONCE(ac->cls) != AEGIS_CPU_BOUND || !cpumask_test_cpu(cpu, p->cpus_ptr))
++		return false;
++	if (READ_ONCE(ac->claimed) || cmpxchg(&ac->claimed, 0, 1))
++		return false;
++	if (READ_ONCE(ac->cls) == AEGIS_CPU_BOUND)
++		return true;
++	WRITE_ONCE(ac->claimed, 0);
++	return false;
++}
++
++/*
++ * AEGIS_VICTIM: a latency wakee that found no idle CPU goes to a CPU running a cpu_bound task
++ * (the target, its previous CPU, then any allowed CPU), which wakeup_preempt_fair() preempts.
++ * A sync wakeup kept on the waker's CPU stays there.
++ */
++static int aegis_find_victim(struct task_struct *p, int prev, int target, int sync)
++{
++	int cpu;
++
++	if (!aegis_lat(aegis_cls(p)) || choose_idle_cpu(target, p) ||
++	    (sync && target == smp_processor_id()))
++		return target;
++	if (aegis_claim(p, target))
++		return target;
++	if (prev != target && aegis_claim(p, prev))
++		goto found;
++	for_each_cpu_wrap(cpu, p->cpus_ptr, target) {
++		if (cpu != target && cpu != prev && aegis_claim(p, cpu)) {
++			prev = cpu;
++			goto found;
++		}
++	}
++	return target;
++found:
++	aegis_stat_inc(AEGIS_ST_VICTIM);
++	return prev;
++}
++
++/* E: the pick without slice protection would run a latency task instead of current */
++static bool aegis_lat_waiting(struct rq *rq)
++{
++	struct task_struct *curr = rq->donor;
++	struct cfs_rq *cfs_rq = &rq->cfs;
++	struct sched_entity *se;
++
++	if (curr->sched_class != &fair_sched_class || cfs_rq->h_nr_queued < 2)
++		return false;
++	do {
++		se = pick_eevdf(cfs_rq, false);
++		if (!se || se->sched_delayed)
++			return false;
++		cfs_rq = group_cfs_rq(se);
++	} while (cfs_rq);
++	return task_of(se) != curr && aegis_lat_queue(aegis_cls(task_of(se)));
++}
++
++/* End the slice of the current task: drop its protection and reschedule */
++static void aegis_end_slice(struct rq *rq)
++{
++	struct sched_entity *se = &rq->donor->se;
++
++	for_each_sched_entity(se)
++		cancel_protect_slice(se);
++	resched_curr(rq);
++}
++
++/* E': aegis_lat_timer_ns after a latency wakeup that did not preempt a non-latency task */
++static enum hrtimer_restart aegis_lat_timer_fn(struct hrtimer *timer)
++{
++	struct aegis_cpu *ac = container_of(timer, struct aegis_cpu, timer);
++	struct rq *rq = cpu_rq(ac->cpu);
++	struct task_struct *curr;
++	struct sched_entity *se;
++	struct rq_flags rf;
++	u8 c;
++
++	rq_lock(rq, &rf);
++	update_rq_clock(rq);
++	curr = rq->donor;
++	c = aegis_cls(curr);
++	if (curr->sched_class == &fair_sched_class && (c == AEGIS_CPU_BOUND || c == AEGIS_MIXED)) {
++		se = &curr->se;
++		for_each_sched_entity(se)
++			update_curr(cfs_rq_of(se));
++		if (aegis_lat_waiting(rq)) {
++			aegis_end_slice(rq);
++			aegis_stat_inc(AEGIS_ST_TIMER_END);
++		}
++	}
++	rq_unlock(rq, &rf);
++	return HRTIMER_NORESTART;
++}
++
++static void aegis_lat_timer_arm(struct rq *rq, struct task_struct *p)
++{
++	struct aegis_cpu *ac = per_cpu_ptr(&aegis_cpu, cpu_of(rq));
++	u8 c = aegis_cls(rq->donor);
++
++	if (!aegis_lat_queue(aegis_cls(p)) || (c != AEGIS_CPU_BOUND && c != AEGIS_MIXED) ||
++	    !sysctl_sched_aegis_lat_timer || hrtimer_is_queued(&ac->timer))
++		return;
++	hrtimer_start(&ac->timer, ns_to_ktime(sysctl_sched_aegis_lat_timer), HRTIMER_MODE_REL_HARD);
++	aegis_stat_inc(AEGIS_ST_TIMER_ARM);
++}
++
++/*
++ * A: a waking latency task preempts a cpu_bound current task, and a waking per-CPU kernel
++ * thread preempts any task (AEGIS_KTHREAD). Only if the wakee is eligible: it is then made the
++ * next buddy, so the pick that follows runs it.
++ */
++static bool aegis_wakeup_preempt(struct task_struct *curr, struct task_struct *p,
++				 struct sched_entity *pse, int wake_flags)
++{
++	bool force;
++
++	if (wake_flags & WF_FORK)
++		return false;
++	force = (sched_feat(AEGIS_PREEMPT) && aegis_lat(aegis_cls(p)) &&
++		 aegis_cls(curr) == AEGIS_CPU_BOUND) ||
++		(sched_feat(AEGIS_KTHREAD) && (p->flags & PF_KTHREAD) && p->nr_cpus_allowed == 1);
++	if (!force)
++		return false;
++	if (pse->sched_delayed || !entity_eligible(cfs_rq_of(pse), pse)) {
++		aegis_stat_inc(AEGIS_ST_INELIGIBLE);
++		return false;
++	}
++	set_next_buddy(&p->se);
++	aegis_stat_inc(AEGIS_ST_PREEMPT);
++	return true;
++}
++
++/* Regular tick: roll the classifier window of current, then E (AEGIS_TICK) */
++static void aegis_tick(struct rq *rq, struct task_struct *curr)
++{
++	aegis_roll(curr, local_clock());
++	WRITE_ONCE(per_cpu_ptr(&aegis_cpu, cpu_of(rq))->cls, aegis_cls(curr));
++	if (sched_feat(AEGIS_TICK) && !aegis_lat(aegis_cls(curr)) && aegis_lat_waiting(rq)) {
++		aegis_end_slice(rq);
++		aegis_stat_inc(AEGIS_ST_TICK);
++	}
++}
++
+ /*
+  * select_task_rq_fair: Select target runqueue for the waking task in domains
+  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
+@@ -9935,6 +10439,9 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 	/* SD_flags and WF_flags share the first nibble */
+ 	int sd_flag = wake_flags & 0xF;
+ 
++	if (sync && sched_feat(AEGIS_SYNC))
++		sync = aegis_sync_keep(current);
++
+ 	/*
+ 	 * required for stable ->cpus_allowed
+ 	 */
+@@ -9986,8 +10493,12 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 		return sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
+ 
+ 	/* Fast path */
+-	if (wake_flags & WF_TTWU)
+-		return select_idle_sibling(p, prev_cpu, new_cpu);
++	if (wake_flags & WF_TTWU) {
++		new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
++		if (sched_feat(AEGIS_VICTIM))
++			new_cpu = aegis_find_victim(p, prev_cpu, new_cpu, sync);
++		return new_cpu;
++	}
+ 
+ 	return new_cpu;
+ }
+@@ -10131,6 +10642,21 @@ preempt_sync(struct rq *rq, int wake_flags,
+ 	return PREEMPT_WAKEUP_NONE;
+ }
+ 
++/* A resched is already pending: make sure the pick it leads to runs the Aegis wakee */
++static void aegis_preempt_pending(struct task_struct *curr, struct task_struct *p, int wake_flags)
++{
++	struct sched_entity *se = &curr->se, *pse = &p->se;
++
++	if (!sched_feat(AEGIS_PREEMPT) && !sched_feat(AEGIS_KTHREAD))
++		return;
++	find_matching_se(&se, &pse);
++	if (se_is_idle(se) != se_is_idle(pse))
++		return;
++	update_curr(cfs_rq_of(se));
++	if (aegis_wakeup_preempt(curr, p, pse, wake_flags))
++		cancel_protect_slice(se);
++}
++
+ /*
+  * Preempt the current task with a newly woken task if needed:
+  */
+@@ -10171,8 +10697,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+ 	 * prevents us from potentially nominating it as a false LAST_BUDDY
+ 	 * below.
+ 	 */
+-	if (!sched_feat(PREEMPT_SHORT) && test_tsk_need_resched(rq->curr))
++	if (!sched_feat(PREEMPT_SHORT) && test_tsk_need_resched(rq->curr)) {
++		aegis_preempt_pending(donor, p, wake_flags);
+ 		return;
++	}
+ 
+ 	if (!sched_feat(WAKEUP_PREEMPTION))
+ 		return;
+@@ -10208,6 +10736,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+ 	if (pse->sched_delayed)
+ 		goto update;
+ 
++	if (aegis_wakeup_preempt(donor, p, pse, wake_flags)) {
++		preempt_action = PREEMPT_WAKEUP_SHORT;
++		goto preempt;
++	}
+ 	/*
+ 	 * If @p has a shorter slice than current and @p is eligible, override
+ 	 * current's slice protection in order to allow preemption.
+@@ -10267,6 +10799,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+ 	if (sched_feat(RUN_TO_PARITY))
+ 		update_protect_slice(cfs_rq, se);
+ 
++	if (sched_feat(AEGIS_CLASSIFY) && aegis_lat(aegis_cls(p)))
++		aegis_stat_inc(AEGIS_ST_LAT_WAIT);
++	if (sched_feat(AEGIS_LAT_TIMER))
++		aegis_lat_timer_arm(rq, p);
+ 	return;
+ 
+ preempt:
+@@ -10372,6 +10908,9 @@ static void put_prev_task_fair(struct rq *rq, struct task_struct *prev, struct t
+ 	cfs_rq->curr = NULL;
+ 	if (se->on_rq)
+ 		__enqueue_entity(cfs_rq, se);
++
++	if (sched_feat(AEGIS_CLASSIFY))
++		aegis_switch_out(rq, prev);
+ }
+ 
+ /*
+@@ -15376,6 +15915,9 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
+ 	if (queued)
+ 		return;
+ 
++	if (sched_feat(AEGIS_CLASSIFY))
++		aegis_tick(rq, curr);
++
+ 	if (static_branch_unlikely(&sched_numa_balancing))
+ 		task_tick_numa(rq, curr);
+ 
+@@ -15552,6 +16094,9 @@ static void set_next_task_fair(struct rq *rq, struct task_struct *p, bool first)
+ 	if (on_rq)
+ 		__dequeue_entity(cfs_rq, se);
+ 
++	if (sched_feat(AEGIS_CLASSIFY))
++		aegis_switch_in(rq, p);
++
+ 	for_each_sched_entity(se) {
+ 		cfs_rq = cfs_rq_of(se);
+ 
+@@ -15959,6 +16504,9 @@ __init void init_sched_fair_class(void)
+ 		zalloc_cpumask_var_node(&per_cpu(select_rq_mask,    i), GFP_KERNEL, cpu_to_node(i));
+ 		zalloc_cpumask_var_node(&per_cpu(should_we_balance_tmpmask, i),
+ 					GFP_KERNEL, cpu_to_node(i));
++		per_cpu(aegis_cpu.cpu, i) = i;
++		hrtimer_setup(&per_cpu(aegis_cpu.timer, i), aegis_lat_timer_fn, CLOCK_MONOTONIC,
++			      HRTIMER_MODE_REL_HARD);
+ 
+ #ifdef CONFIG_CFS_BANDWIDTH
+ 		INIT_CSD(&cpu_rq(i)->cfsb_csd, __cfsb_csd_unthrottle, cpu_rq(i));
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 8f0dee8fc..de6670bde 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -142,3 +142,25 @@ SCHED_FEAT(LATENCY_WARN, false)
+  */
+ SCHED_FEAT(NI_RANDOM, true)
+ SCHED_FEAT(NI_RATE, true)
++
++/*
++ * Aegis (adaptive policy ported from the Aegis sched_ext scheduler). All off: plain EEVDF.
++ * AEGIS_CLASSIFY feeds the per-task classifier that every other AEGIS_* feature reads.
++ */
++SCHED_FEAT(AEGIS_CLASSIFY, false)
++/* B: latency classes and unclassified tasks request a short slice (earlier deadline) */
++SCHED_FEAT(AEGIS_LAT_SLICE, false)
++/* A: a waking latency task preempts a cpu_bound current task */
++SCHED_FEAT(AEGIS_PREEMPT, false)
++/* A: with no idle CPU, a waking latency task goes to a CPU running a cpu_bound task */
++SCHED_FEAT(AEGIS_VICTIM, false)
++/* E: at the tick, a non-latency task yields to a latency task the unprotected pick prefers */
++SCHED_FEAT(AEGIS_TICK, false)
++/* E': same check aegis_lat_timer_ns after a latency wakeup that did not preempt */
++SCHED_FEAT(AEGIS_LAT_TIMER, false)
++/* light sleepers (CPU share <= aegis_head_pm) wake with lag >= 0 at the head of the queue */
++SCHED_FEAT(AEGIS_HEAD, false)
++/* honour WF_SYNC only from latency wakers, or wakers that learned to block right after */
++SCHED_FEAT(AEGIS_SYNC, false)
++/* a waking per-CPU kernel thread preempts its CPU */
++SCHED_FEAT(AEGIS_KTHREAD, false)
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 4c25fbe84..fb6ba88ce 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3148,6 +3148,11 @@ extern __read_mostly unsigned int sysctl_sched_nr_migrate;
+ extern __read_mostly unsigned int sysctl_sched_migration_cost;
+ 
+ extern unsigned int sysctl_sched_base_slice;
++extern unsigned int sysctl_sched_aegis_lat_slice;
++extern unsigned int sysctl_sched_aegis_lat_timer;
++extern unsigned int sysctl_sched_aegis_head_pm;
++extern unsigned int sysctl_sched_aegis_sync_ns;
++extern void aegis_stats_show(struct seq_file *m);
+ 
+ extern int sysctl_resched_latency_warn_ms;
+ extern int sysctl_resched_latency_warn_once;
+-- 
+2.56.1
+

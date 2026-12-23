@@ -1,0 +1,3 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+p10-sw-long switchall p10 mixed 1800 arch-c8-l2
+hill-part-long partial p10+hill mixed 1800 arch-c8

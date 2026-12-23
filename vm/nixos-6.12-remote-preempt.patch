@@ -1,0 +1,44 @@
+--- a/scheduler/bpf/aegis.bpf.c
++++ b/scheduler/bpf/aegis.bpf.c
+@@ -246,6 +246,31 @@
+ const volatile u32 victim_order;
+ const volatile s32 llc_id[AEGIS_MAX_CPUS];	/* L3 id per CPU, set by the loader */
+ 
++/*
++ * Kernels where SCX_ENQ_PREEMPT is lost when a task is inserted into a REMOTE CPU's local DSQ
++ * from ops.enqueue (docs/nixos-6.12.md). The deferred insert goes through
++ * move_remote_task_to_local_dsq() -> activate_task(); enqueue_task_scx() ORs
++ * rq->scx.extra_enq_flags (u64) into its int parameter, dropping bit 32 (SCX_ENQ_PREEMPT): the
++ * victim keeps its slice (up to 20 ms) and the woken task waits in the victim's local DSQ, where
++ * the tick bound (E) cannot see it. Fixed upstream by 57ccf5ccdc56 ("sched_ext: Fix
++ * enqueue_task_scx() truncation of upper enqueue flags"): v7.0, v6.19.9, v6.18.19; absent from
++ * 6.12.y (checked up to 6.12.117) and 6.13-6.17. On those kernels, follow a remote preemptive
++ * insert with an explicit SCX_KICK_PREEMPT. Distribution kernels carrying a backport are not
++ * detected: the kick is then redundant (it may end the woken task's slice if it already runs;
++ * it is re-queued in LAT, which dispatch serves first).
++ */
++/* LINUX_KERNEL_VERSION: libbpf __kconfig extern, declared in scx/common.bpf.h */
++static __always_inline bool remote_preempt_flag_lost(void)
++{
++	u32 v = LINUX_KERNEL_VERSION;
++
++	if (v >= KERNEL_VERSION(7, 0, 0) || (v >= KERNEL_VERSION(6, 19, 9)))
++		return false;
++	if (v >= KERNEL_VERSION(6, 19, 0))
++		return true;
++	return v < KERNEL_VERSION(6, 18, 19);
++}
++
+ /* Claim @cpu as a preemption victim for @p if it runs a cpu_bound task. */
+ static __always_inline bool try_claim(struct task_struct *p, s32 cpu)
+ {
+@@ -454,6 +479,9 @@
+ 		v = find_victim(p, cpu);
+ 		if (v >= 0) {
+ 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | v, slice, enq_flags | SCX_ENQ_PREEMPT);
++			/* the kick runs from irq_work after the deferred remote insert (ext.c) */
++			if (v != cpu && remote_preempt_flag_lost())
++				scx_bpf_kick_cpu(v, SCX_KICK_PREEMPT);
+ 			cnt_inc(AEGIS_CNT_PREEMPT_WAKE);
+ 			return;
+ 		}

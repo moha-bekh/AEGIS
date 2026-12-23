@@ -1,0 +1,34 @@
+[defaults]
+memory = "2G"
+cpus = 4
+timeout = "90m"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+cpus = 4
+
+[[target]]
+name = "arch-c8"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "arch-c16"
+image = "arch"
+cpus = 16
+
+[[target]]
+name = "fedora-previous-c4"
+image = "fedora-previous"
+
+[[target]]
+name = "nixos-c4"
+image = "nixos"
+
+[run]
+command = "sh ./p12-guest.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

@@ -1,0 +1,8 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+p10-part-many1000 partial p10 many1000 20
+p10-sw-fork switchall p10 fork 20
+p10-part-yield partial p10 yield 20
+p10-sw-yield switchall p10 yield 20
+p10-part-hotplug partial p10 hotplug 20
+p10-part-exec partial p10 exec 15
+ly-part-live partial ly live 40

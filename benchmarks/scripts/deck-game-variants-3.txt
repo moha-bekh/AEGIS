@@ -1,0 +1,6 @@
+# In-game render-role test (deck-game-power.sh --variants).
+eevdf
+p10
+roles       --roles /home/deck/dev/AEGIS/scheduler/roles/deck-witcher3.roles
+roles-nopre --roles /home/deck/dev/AEGIS/scheduler/roles/deck-witcher3.roles --no-preempt --lat-timer-us 0
+gpufg       --gpu-fg

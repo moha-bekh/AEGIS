@@ -1,0 +1,12 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+eevdf-mixed partial eevdf mixed 60
+p10-part-mixed partial p10 mixed 60
+p10-sw-mixed switchall p10 mixed 60
+llc-part-mixed partial p10+llc mixed 60
+llc-sw-mixed switchall p10+llc mixed 60
+fix-part-mixed partial fix mixed 60
+p10-part-live partial p10 live 40
+fix-part-live partial fix live 40
+p10-sw-many5000 switchall p10 many5000 30
+p10-part-hotplug partial p10 hotplug 20
+llc-sw-hotplug switchall p10+llc hotplug 20

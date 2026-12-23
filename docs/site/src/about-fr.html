@@ -1,0 +1,37 @@
+<div class="view" id="v-apropos" data-nav="À propos" hidden>
+<header class="vhead"><div class="eyebrow">À propos</div><h1>D'une note sur un téléphone à un ordonnanceur mesuré</h1><p class="lede">Aegis est le travail d'une seule personne, de la première idée aux campagnes publiées. Voici d'où il vient.</p></header>
+
+<section id="a-auteur"><h2>L'auteur</h2>
+<p>Je m'appelle <b>Mohamed Bekheira</b>. J'ai arrêté les études après le bac et je n'ai pas de parcours universitaire : je suis autodidacte, et aujourd'hui étudiant en ingénierie logicielle à <b>42 Paris</b>. La programmation est une passion avant d'être un métier : Linux, les systèmes d'exploitation, la performance, et ce qui se passe réellement entre le matériel et un programme.</p>
+</section>
+
+<section id="a-parcours"><h2>Le parcours</h2>
+<p><b>42 Paris</b> est une école sans professeurs ni cours magistraux : on apprend en construisant, projet après projet, et en se faisant corriger par ses pairs. Le chemin vers Aegis passe par ces projets, presque tous en C : un shell Unix (<i>minishell</i> : processus, signaux, tubes), un lancer de rayons (<i>miniRT</i>), un serveur HTTP asynchrone en C++ sur <code>epoll</code> (<i>WebServ</i>), de l'assembleur x86-64 et l'ABI System V (<i>libasm</i>), l'analyse de binaires ELF (<i>ft_nm</i>), une distribution Linux compilée depuis les sources (<i>ft_linux</i>), les premiers pas d'un noyau i386 démarré par GRUB (<i>KFS, Kernel From Scratch</i>), et une simulation à événements discrets avec ordonnancement sous dépendances (<i>krpsim</i>). Côté infrastructure : Kubernetes, Terraform, Ansible, réseaux simulés en BGP EVPN.</p>
+<p>Je me suis ensuite tourné vers le <b>performance engineering</b>. Ce que j'y aime, c'est qu'il oblige à étudier toute la pile, du transistor jusqu'aux applications : un temps de réponse dépend autant du cache et de l'ordonnanceur que du code qu'on a écrit. On ne peut pas tout recoder, malheureusement, mais on peut étudier la majeure partie de ce qui existe dès que ça nous intéresse, et comprendre d'où ça vient.</p>
+</section>
+
+<section id="a-devutils"><h2>devutils</h2>
+<p>En parallèle, je construis <a href="https://devutils-org.com/"><b>devutils</b></a> : de petits outils Linux en Rust, en lecture seule par défaut, qui montrent leurs preuves à côté de chaque réponse (« Small tools. Honest answers. »). Deux d'entre eux ont directement servi Aegis :</p>
+<ul>
+<li><a href="https://devutils-org.com/tools/omn/"><b>Omniscient</b></a> (<code>omn</code>) mesure un programme ou une machine directement par les API du noyau (eBPF, <code>perf_event_open</code>, procfs, sysfs), en affichant la perte de collecte et le coût de la mesure. Il a servi de témoin indépendant : attente en file, changements de contexte, migrations et compteurs matériels mesurés sans faire confiance aux compteurs d'Aegis lui-même.</li>
+<li><a href="https://devutils-org.com/tools/distroproof/"><b>distroproof</b></a> fait tourner un programme sur une matrice de VM de distributions, chacune sur son vrai noyau. C'est lui qui a vérifié qu'Aegis se charge et tourne ailleurs que sur ma machine.</li>
+</ul>
+<p>Les autres outils, <a href="https://devutils-org.com/tools/atfq/">atfq</a> (diagnostic Linux), <a href="https://devutils-org.com/tools/xpac/">xpac</a> (inventaire des paquets) et <a href="https://devutils-org.com/tools/vmanyware/">VMAnyware</a> (labos Proxmox reproductibles), suivent la même idée : rendre un système compréhensible et reproductible. Et c'est la même envie qui m'a fait publier la <a href="https://devutils-org.com/library/"><b>Library</b></a> : une carte qui va de la matière au logiciel, avec l'histoire de chaque étage, pour étudier la pile entière plutôt qu'un morceau.</p>
+</section>
+
+<section id="a-lectures"><h2>Les lectures</h2>
+<p>Ce que je sais des systèmes, je l'ai appris au fil des années, par la pratique, des vidéos et des livres. Un a compté plus que les autres : <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/"><i>Operating Systems: Three Easy Pieces</i></a> (OSTEP), de Remzi et Andrea Arpaci-Dusseau. Ses chapitres sur l'ordonnancement (MLFQ, loterie, ordonnancement multiprocesseur) sont la base des neuf politiques « de manuel » contre lesquelles Aegis est mesuré. Plus récemment, <i>Systems Performance: Enterprise and the Cloud</i> de Brendan Gregg m'a donné des idées et des pratiques de mesure qu'on retrouve dans la méthode d'Aegis. À côté : <i>Computer Systems: A Programmer's Perspective</i>, <i>Low-Level Programming</i> (Igor Zhirkov), <i>The Rust Programming Language</i>, <i>A Philosophy of Software Design</i> (John Ousterhout), <i>Designing Data-Intensive Applications</i> et <i>Code</i> de Charles Petzold.</p>
+</section>
+
+<section id="a-origine"><h2>L'idée de départ</h2>
+<p>Aegis a commencé par une note sur un iPhone, sous le titre « kernel ideas » :</p>
+<blockquote>« je me demande s'il existe un scheduler avec de la prédiction, voir différents types de scheduler, et en fonction du comportement du process il sera assigné à tel ou tel groupe »</blockquote>
+<p>Pas de laboratoire, pas d'algorithme décidé d'avance : une question. Elle a mené à un premier ordonnanceur <code>sched_ext</code> minimal, puis à l'observation du comportement des tâches, à un classifieur, et à une politique qui sert d'abord les tâches qui réagissent.</p>
+<p>La prédiction elle-même n'a pas survécu aux mesures : prédire les rafales, s'auto-régler en ligne ou apprendre un arbre de décision ont tous fait moins bien que des règles simples, et ont été abandonnés (voir <a href="#v-historique">Journal</a>). En chemin, les jeux, les serveurs et l'inférence ont montré quelque chose de plus intéressant : <b>ce qu'une tâche fait sur le processeur ne dit pas toujours à quel point elle compte</b>. Un fil de rendu peut calculer en continu et décider pourtant de la fluidité d'une image.</p>
+</section>
+
+<section id="a-methode"><h2>Comment le travail a été fait</h2>
+<p>Seul, de A à Z, sur une machine dédiée (Ryzen 9 3900X) et un Steam Deck. Chaque idée suit le même chemin : hypothèse, prototype, mesure contrôlée contre EEVDF, décision GO / NO-GO, puis un document de décision (ADR). Les idées rejetées restent documentées, parce qu'elles comptent autant que celles qui ont marché.</p>
+<p>J'ai utilisé intensivement des agents de programmation IA : pour écrire et refondre du code, construire les bancs de mesure, chercher des références et rédiger. Les hypothèses, la lecture des mesures brutes, les décisions et les conclusions sont les miennes. Tout est ouvert : le code, les scripts de mesure, les données brutes et l'article, pour que chacun puisse refaire les mesures et juger sur pièces.</p>
+</section>
+</div>

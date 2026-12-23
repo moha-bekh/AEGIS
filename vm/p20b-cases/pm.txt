@@ -1,0 +1,18 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# One VM per case (vm/p20b-run.sh): a guest that hangs only loses its own case.
+# EEVDF first in each group: a hang without Aegis is the VM's, not Aegis's.
+eevdf-pm-freezer partial eevdf pm-freezer-freeze 50
+p10-part-pm-freezer partial p10+rmax1000 pm-freezer-freeze 50
+p10-sw-pm-freezer switchall p10+rmax1000 pm-freezer-freeze 50
+eevdf-pm-devices partial eevdf pm-devices-freeze 50
+p10-part-pm-devices partial p10+rmax1000 pm-devices-freeze 50
+p10-sw-pm-devices switchall p10+rmax1000 pm-devices-freeze 50
+eevdf-pm-core-mem partial eevdf pm-core-mem 50
+p10-part-pm-core-mem partial p10+rmax1000 pm-core-mem 50
+p10-sw-pm-core-mem switchall p10+rmax1000 pm-core-mem 50
+eevdf-s2idle partial eevdf s2idle 40
+p10-part-s2idle partial p10+rmax1000 s2idle 40
+p10-sw-s2idle switchall p10+rmax1000 s2idle 40
+eevdf-s3 partial eevdf s3 40
+p10-part-s3 partial p10+rmax1000 s3 40
+p10-sw-s3 switchall p10+rmax1000 s3 40

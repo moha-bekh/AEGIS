@@ -1,0 +1,9 @@
+# mkinitcpio preset file for the 'linux-aegis' package (a unified kernel image beside arch-linux.efi;
+# systemd-boot lists it on its own, the default entry is not changed)
+
+ALL_kver="/boot/vmlinuz-linux-aegis"
+
+PRESETS=('default')
+
+default_uki="/boot/EFI/Linux/arch-linux-aegis.efi"
+default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"

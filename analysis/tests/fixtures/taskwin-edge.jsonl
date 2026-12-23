@@ -1,0 +1,6 @@
+{"type":"win","reason":"window","pid":7001,"tgid":7000,"start_time_ns":10,"comm":"dd","policy":0,"win_start_ns":1000000000,"win_end_ns":1100000000,"cpu_ns":5000000,"rq_wait_ns":100000,"blocked_s_ns":20000000,"blocked_d_ns":60000000,"wakeups":10,"switch_in":10,"preempt_vol":10,"preempt_invol":0,"migrations":2,"bursts":{"n":10,"sum_ns":5000000,"max_ns":900000,"hist":[0,0,0,0,0,0,0,0,0,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"wake_lat":{"n":10,"sum_ns":100000,"max_ns":20000,"hist":[0,0,0,2,6,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"rq_wait":{"n":10,"hist":[0,0,0,2,6,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"last_cpu":3,"future_field":{"x":1}}
+this line is not JSON
+{"type":"win","reason":"exit","pid":7001,"tgid":7000,"start_time_ns":10,"comm":"dd","win_start_ns":1100000000,"win_end_ns":1150000000,"cpu_ns":1000000,"bursts":{"n":1,"sum_ns":1000000,"max_ns":1000000,"hist":[0,0,0,0,0,0,0,0,0,0,1]},"wake_lat":{"n":0,"sum_ns":0,"max_ns":0,"hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"rq_wait":{"n":0,"hist":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}
+{"type":"win","reason":"window","pid":7002,"tgid":7000,"start_time_ns":20,"comm":"synth-cpu-0","win_start_ns":1000000000,"win_end_ns":1000000000}
+{"type":"stats","note":"unknown record type from a future observer"}
+{"type":"end","records":4,"lost":2,"ringbuf_bytes":4194304,"duration_ns":200000000}

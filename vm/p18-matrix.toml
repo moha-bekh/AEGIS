@@ -1,0 +1,80 @@
+# Aegis Phase 18 (scale and robustness) VM targets: vm/p18-run.sh (through devlock).
+# "<distro>-c<N>-l<S>": N vCPUs in S LLCs (sockets), see vm/p18-qemu.sh. At most 16 vCPUs at once.
+
+[defaults]
+memory = "4G"
+cpus = 4
+timeout = "150m"
+
+[[target]]
+name = "arch-c4"
+image = "arch"
+
+[[target]]
+name = "arch-c2-l2"
+image = "arch"
+cpus = 2
+
+[[target]]
+name = "arch-c4-l2"
+image = "arch"
+
+[[target]]
+name = "arch-c4-l4"
+image = "arch"
+
+[[target]]
+name = "arch-c8"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "arch-c8-l2"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "arch-c8-l4"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "arch-c8-l8"
+image = "arch"
+cpus = 8
+
+[[target]]
+name = "arch-c16-l2"
+image = "arch"
+cpus = 16
+
+[[target]]
+name = "arch-c16-l4"
+image = "arch"
+cpus = 16
+
+[[target]]
+name = "arch-c16-l8"
+image = "arch"
+cpus = 16
+
+[[target]]
+name = "fedora-previous-c4"
+image = "fedora-previous"
+
+[[target]]
+name = "nixos-c4"
+image = "nixos"
+
+[[target]]
+name = "debian-sid-c8-l2"
+image = "debian-sid"
+cpus = 8
+
+[run]
+setup = "sh ./p18-setup.sh"
+command = "sh ./p18-guest.sh"
+as_user = "root"
+probe = true
+exclude = [".git", "build/target", "results", ".distroproof", "out"]
+collect = ["out"]

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["workloads", "scheduler/userspace", "analysis"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+
+[profile.release]
+debug = 1        # keep symbols for perf profiling

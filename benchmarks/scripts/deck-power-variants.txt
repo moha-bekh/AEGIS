@@ -1,0 +1,11 @@
+# Steam Deck power variants (benchmarks/scripts/deck-power.sh). One "name flags..." per line.
+# eevdf = fair class; lavd = third_party scx_lavd 1.1.4 (switch-all); else aegis-sched flags.
+# p10 on 8 CPUs already packs to 2 (a quarter of the CPUs, ADR 0025) and arms a 250 us LAT timer.
+eevdf
+lavd
+p10
+nolat   --lat-timer-us 0
+nopre   --no-preempt
+nosmt   --no-smt
+pack0   --pack 0
+pack4   --pack 4

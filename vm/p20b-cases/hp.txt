@@ -1,0 +1,10 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+p10-part-hp2 partial p10 hotplug2 30
+p10-sw-hp2 switchall p10 hotplug2 30
+eevdf-hp10 partial eevdf hotplug10 60
+p10-part-hp10 partial p10+rmax1000 hotplug10 60
+p10-sw-hp10 switchall p10+rmax1000 hotplug10 60
+p10-part-storm20 partial p10+rmax1000 hpstorm20 40
+p10-sw-storm20 switchall p10+rmax1000 hpstorm20 40
+p10-part-norestart partial p10+norestart hotplug2 30
+p10-part-limit partial p10 hotplug10 60

@@ -1,0 +1,4 @@
+# Per-thread diagnosis variants (deck-game-threads.sh).
+eevdf
+p10
+nopre-nolat --no-preempt --lat-timer-us 0

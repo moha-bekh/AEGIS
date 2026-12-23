@@ -1,0 +1,6 @@
+# In-game under load (deck-game-power.sh --hogs 16 --variants).
+eevdf
+lavd
+p10
+roles       --roles /home/deck/dev/AEGIS/scheduler/roles/deck-witcher3.roles
+gpufg       --gpu-fg

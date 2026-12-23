@@ -1,0 +1,5 @@
+# In-game round 3: cut idle entries further (deck-game-power.sh --variants).
+eevdf
+nopre       --no-preempt
+nopre-nolat --no-preempt --lat-timer-us 0
+nopre-slat  --no-preempt --slice-lat-us 20000

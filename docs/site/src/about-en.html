@@ -1,0 +1,37 @@
+<div class="view" id="v-apropos" data-nav="About" hidden>
+<header class="vhead"><div class="eyebrow">About</div><h1>From a note on a phone to a measured scheduler</h1><p class="lede">Aegis is the work of one person, from the first idea to the published campaigns. This is where it comes from.</p></header>
+
+<section id="a-auteur"><h2>The author</h2>
+<p>I am <b>Mohamed Bekheira</b>. I left school after the baccalauréat and have no university background: I am self-taught, and now a software engineering student at <b>42 Paris</b>. Programming is a passion before it is a job: Linux, operating systems, performance, and what really happens between the hardware and a program.</p>
+</section>
+
+<section id="a-parcours"><h2>The path</h2>
+<p><b>42 Paris</b> is a school without teachers or lectures: you learn by building, project after project, reviewed by your peers. The road to Aegis runs through those projects, almost all in C: a Unix shell (<i>minishell</i>: processes, signals, pipes), a ray tracer (<i>miniRT</i>), an asynchronous HTTP server in C++ on <code>epoll</code> (<i>WebServ</i>), x86-64 assembly and the System V ABI (<i>libasm</i>), ELF binary analysis (<i>ft_nm</i>), a Linux distribution built from source (<i>ft_linux</i>), the first steps of an i386 kernel booted by GRUB (<i>KFS, Kernel From Scratch</i>), and a discrete-event simulation with dependency-constrained scheduling (<i>krpsim</i>). On the infrastructure side: Kubernetes, Terraform, Ansible, simulated BGP EVPN networks.</p>
+<p>I then turned to <b>performance engineering</b>. What I love about it is that it forces you to study the whole stack, from the transistor to the applications: a response time depends as much on the cache and the scheduler as on the code you wrote. You cannot recode everything, unfortunately, but you can study most of what exists whenever it interests you, and understand where it comes from.</p>
+</section>
+
+<section id="a-devutils"><h2>devutils</h2>
+<p>Alongside, I build <a href="https://devutils-org.com/"><b>devutils</b></a>: small Linux tools in Rust, read-only by default, that show their evidence beside every answer ("Small tools. Honest answers."). Two of them served Aegis directly:</p>
+<ul>
+<li><a href="https://devutils-org.com/tools/omn/"><b>Omniscient</b></a> (<code>omn</code>) measures a program or a machine straight from kernel APIs (eBPF, <code>perf_event_open</code>, procfs, sysfs), with collection loss and measurement cost shown beside the results. It was the independent witness: run-queue waits, context switches, migrations and hardware counters measured without trusting Aegis's own counters.</li>
+<li><a href="https://devutils-org.com/tools/distroproof/"><b>distroproof</b></a> runs a program across a matrix of distribution VMs, each on its real kernel. It is what checked that Aegis loads and runs somewhere other than my machine.</li>
+</ul>
+<p>The other tools, <a href="https://devutils-org.com/tools/atfq/">atfq</a> (Linux diagnostics), <a href="https://devutils-org.com/tools/xpac/">xpac</a> (package inventory) and <a href="https://devutils-org.com/tools/vmanyware/">VMAnyware</a> (reproducible Proxmox labs), follow the same idea: make a system understandable and reproducible. The same urge made me publish the <a href="https://devutils-org.com/library/"><b>Library</b></a>: a map from matter to software, with the history of each layer, to study the whole stack rather than one piece of it.</p>
+</section>
+
+<section id="a-lectures"><h2>Reading</h2>
+<p>What I know about systems I learned over the years, by practice, videos and books. One mattered more than the others: <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/"><i>Operating Systems: Three Easy Pieces</i></a> (OSTEP), by Remzi and Andrea Arpaci-Dusseau. Its scheduling chapters (MLFQ, lottery, multiprocessor scheduling) are the basis of the nine "textbook" policies Aegis is measured against. More recently, Brendan Gregg's <i>Systems Performance: Enterprise and the Cloud</i> gave me ideas and measurement practices that show in Aegis's method. Beside them: <i>Computer Systems: A Programmer's Perspective</i>, <i>Low-Level Programming</i> (Igor Zhirkov), <i>The Rust Programming Language</i>, <i>A Philosophy of Software Design</i> (John Ousterhout), <i>Designing Data-Intensive Applications</i> and Charles Petzold's <i>Code</i>.</p>
+</section>
+
+<section id="a-origine"><h2>The starting idea</h2>
+<p>Aegis began as a note on an iPhone, under the heading "kernel ideas":</p>
+<blockquote>"I wonder whether there is a scheduler with prediction, maybe different types of scheduler, and depending on the process's behaviour it would be assigned to one group or another"</blockquote>
+<p>No lab, no algorithm decided in advance: a question. It led to a minimal <code>sched_ext</code> scheduler, then to observing how tasks behave, to a classifier, and to a policy that serves reacting tasks first.</p>
+<p>Prediction itself did not survive measurement: predicting bursts, tuning online or learning a decision tree all did worse than simple rules and were dropped (see the <a href="#v-historique">Journal</a>). Along the way, games, servers and inference showed something more interesting: <b>what a task does on the CPU does not always say how much it matters</b>. A render thread can compute non-stop and still decide whether a frame is smooth.</p>
+</section>
+
+<section id="a-methode"><h2>How the work was done</h2>
+<p>Alone, end to end, on a dedicated machine (Ryzen 9 3900X) and a Steam Deck. Every idea takes the same path: hypothesis, prototype, controlled measurement against EEVDF, a GO / NO-GO decision, then a decision record (ADR). Rejected ideas stay documented, because they count as much as the ones that worked.</p>
+<p>I used AI coding agents extensively: to write and refactor code, build the measurement harnesses, search the literature and draft text. The hypotheses, the reading of the raw measurements, the decisions and the conclusions are mine. Everything is open: the code, the measurement scripts, the raw data and the paper, so anyone can redo the measurements and judge on the evidence.</p>
+</section>
+</div>

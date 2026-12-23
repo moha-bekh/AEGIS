@@ -1,0 +1,9 @@
+# Phase 16 campaign rules (benchmarks/scripts/phase16.sh): first match wins.
+audio   comm=media-audio-
+render  comm=media-render-
+# kernel build under load: compilers, assembler, linker, make
+bg      comm=cc1
+bg      comm=as
+bg      comm=ld
+bg      comm=make
+bg      comm=stress-ng

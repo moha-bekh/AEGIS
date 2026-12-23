@@ -1,0 +1,237 @@
+From ff98b19cce57edba43d82c7d309efd1e3f54f6a5 Mon Sep 17 00:00:00 2001
+From: moha-bekh <73723258+moha-bekh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:29:45 +0100
+Subject: [PATCH] sched/fair: Aegis: AEGIS_PICK (KERN-02 A3) picks waiting
+ latency tasks FIFO before EEVDF
+
+Waiting latency-class tasks join a per-rq FIFO (wakeup, migration, preemption) and are picked in
+that order, ignoring EEVDF eligibility, as the sched_ext version's latency queue does. After
+AEGIS_PICK_MAX (8) FIFO picks in a row with other tasks waiting, one EEVDF pick. Stale entries
+(class changed, delayed dequeue) are dropped lazily. Off by default, even with
+SCHED_AEGIS_DEFAULT.
+
+VM b8, 3 rounds (vm/results/20261204T121418Z-kfair-b8), against all other AEGIS_* on:
+W9 p99 199 -> 106 us and short-task completions 1,568 -> 1,696; hackbench probe p99.9
+85 -> 46 us; W2 p99 31 -> 18 us; W1 p99.9 and rpc unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/linux/sched.h   |  1 +
+ kernel/sched/core.c     |  1 +
+ kernel/sched/fair.c     | 72 +++++++++++++++++++++++++++++++++++++++--
+ kernel/sched/features.h |  6 ++++
+ kernel/sched/sched.h    |  2 ++
+ 5 files changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index cdff8351b..9017ca30f 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -650,6 +650,7 @@ struct sched_aegis {
+ 	u8				grp_idx;	/* AEGIS_AUTOBG: slot of the comm group, 0xff: none */
+ 	u32				grp_key;	/* hash of comm */
+ 	u32				grp_gen;	/* gate window the task was last counted in */
++	struct list_head		pick_node;	/* AEGIS_PICK: in cfs_rq->aegis_pick while waiting */
+ };
+ 
+ struct sched_rt_entity {
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 09010323f..fb7f92e20 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4597,6 +4597,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.rel_deadline		= 0;
+ 	INIT_LIST_HEAD(&p->se.group_node);
+ 	memset(&p->aegis, 0, sizeof(p->aegis));
++	INIT_LIST_HEAD(&p->aegis.pick_node);
+ 
+ 	/* A delayed task cannot be in clone(). */
+ 	WARN_ON_ONCE(p->se.sched_delayed);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 3785a694f..3257bee89 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -1315,13 +1315,15 @@ enum aegis_stat {
+ 	AEGIS_ST_PREEMPT_UNK,	/* preemptions by unclassified tasks */
+ 	AEGIS_ST_PREEMPT_MIX,	/* preemptions by light mixed tasks */
+ 	AEGIS_ST_BG_GROUP,	/* gate windows that tagged a comm group as background (AEGIS_AUTOBG) */
++	AEGIS_ST_PICK_FIFO,	/* picks from the latency FIFO (AEGIS_PICK) */
++	AEGIS_ST_PICK_BOUND,	/* EEVDF picks forced by the starvation bound */
+ 	AEGIS_NR_STATS,
+ };
+ 
+ static const char * const aegis_stat_names[AEGIS_NR_STATS] = {
+ 	"windows", "preempt", "victim", "tick", "timer_arm", "timer_end", "head",
+ 	"sync_strip", "sync_keep", "ineligible", "lat_wait", "unk_hot", "lat_hot",
+-	"preempt_unknown", "preempt_mixed", "bg_group",
++	"preempt_unknown", "preempt_mixed", "bg_group", "pick_fifo", "pick_bound",
+ };
+ 
+ struct aegis_cpu {
+@@ -1543,6 +1545,26 @@ static inline bool aegis_lat(u8 c)
+ 	return aegis_lat_raw(c);
+ }
+ 
++#define AEGIS_PICK_MAX	8
++
++/* AEGIS_PICK: a waiting latency task joins the FIFO tail (wakeup, migration, preemption) */
++static inline void aegis_pick_add(struct cfs_rq *cfs_rq, struct sched_entity *se)
++{
++	struct task_struct *p;
++
++	if (!sched_feat(AEGIS_PICK) || !entity_is_task(se) || se->sched_delayed)
++		return;
++	p = task_of(se);
++	if (list_empty(&p->aegis.pick_node) && aegis_lat(aegis_cls(p)))
++		list_add_tail(&p->aegis.pick_node, &rq_of(cfs_rq)->cfs.aegis_pick);
++}
++
++static inline void aegis_pick_del(struct sched_entity *se)
++{
++	if (entity_is_task(se))
++		list_del_init(&task_of(se)->aegis.pick_node);
++}
++
+ /* What the sched_ext version queues in its LAT DSQ: latency classes and unclassified tasks */
+ static inline bool aegis_lat_queue(u8 c)
+ {
+@@ -7108,6 +7130,8 @@ enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 		}
+ #endif
+ 	}
++	if (se != cfs_rq->curr)
++		aegis_pick_add(cfs_rq, se);
+ }
+ 
+ static void set_next_buddy(struct cfs_rq *cfs_rq, struct sched_entity *se)
+@@ -7211,6 +7235,7 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+ 	se_update_runnable(se);
+ 
+ 	update_stats_dequeue_fair(cfs_rq, se, flags);
++	aegis_pick_del(se);
+ 
+ 	se->on_rq = 0;
+ 	account_entity_dequeue(cfs_rq, se);
+@@ -7249,6 +7274,7 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 	}
+ 
+ 	update_stats_curr_start(cfs_rq, se);
++	aegis_pick_del(se);
+ 	WARN_ON_ONCE(cfs_rq->h_curr);
+ 	cfs_rq->h_curr = se;
+ 
+@@ -7272,13 +7298,48 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 
+ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags);
+ 
++/*
++ * AEGIS_PICK: the head of the latency FIFO, or NULL for an EEVDF pick (empty FIFO, a protected
++ * current slice, or the starvation bound). Stale entries (class changed, delayed) are dropped.
++ */
++static struct sched_entity *aegis_pick_fifo(struct cfs_rq *cfs_rq, bool protect)
++{
++	struct sched_entity *curr = cfs_rq->curr;
++	struct sched_aegis *a, *n;
++	unsigned int nf = 0;
++
++	if (curr && curr->on_rq && protect && protect_slice(curr))
++		return NULL;
++	list_for_each_entry_safe(a, n, &cfs_rq->aegis_pick, pick_node) {
++		struct task_struct *p = container_of(a, struct task_struct, aegis);
++
++		if (p->se.sched_delayed || !p->se.on_rq || !aegis_lat(aegis_cls(p))) {
++			list_del_init(&a->pick_node);
++			continue;
++		}
++		nf++;
++		if (cfs_rq->aegis_pick_run >= AEGIS_PICK_MAX && cfs_rq->h_nr_queued > nf + !!curr) {
++			cfs_rq->aegis_pick_run = 0;
++			aegis_stat_inc(AEGIS_ST_PICK_BOUND);
++			return NULL;
++		}
++		cfs_rq->aegis_pick_run++;
++		aegis_stat_inc(AEGIS_ST_PICK_FIFO);
++		return &p->se;
++	}
++	cfs_rq->aegis_pick_run = 0;
++	return NULL;
++}
++
+ static struct sched_entity *
+ pick_next_entity(struct rq *rq, bool protect)
+ {
+ 	struct cfs_rq *cfs_rq = &rq->cfs;
+ 	struct sched_entity *se;
+ 
+-	se = pick_eevdf(cfs_rq, protect);
++	se = sched_feat(AEGIS_PICK) ? aegis_pick_fifo(cfs_rq, protect) : NULL;
++	if (!se)
++		se = pick_eevdf(cfs_rq, protect);
+ 	if (se->sched_delayed) {
+ 		__dequeue_task(rq, task_of(se), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
+ 		/*
+@@ -7305,6 +7366,8 @@ static void put_prev_entity(struct cfs_rq *cfs_rq, struct sched_entity *prev)
+ 	}
+ 	WARN_ON_ONCE(cfs_rq->h_curr != prev);
+ 	cfs_rq->h_curr = NULL;
++	if (prev->on_rq)
++		aegis_pick_add(cfs_rq, prev);
+ }
+ 
+ static void
+@@ -8668,6 +8731,8 @@ static int choose_idle_cpu(int cpu, struct task_struct *p)
+ static void
+ requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ {
++	struct sched_entity *se0 = se;
++
+ 	/*
+ 	 * se->sched_delayed should imply: se->on_rq == 1.
+ 	 * Because a delayed entity is one that is still on
+@@ -8688,6 +8753,8 @@ requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 
+ 	update_load_avg(cfs_rq, se, 0);
+ 	clear_delayed(se);
++	if (se0 != cfs_rq->curr)
++		aegis_pick_add(cfs_rq, se0);
+ }
+ 
+ static unsigned long enqueue_hierarchy(struct task_struct *p, int flags)
+@@ -16352,6 +16419,7 @@ static void set_next_task_fair(struct rq *rq, struct task_struct *p, bool first)
+ void init_cfs_rq(struct cfs_rq *cfs_rq)
+ {
+ 	cfs_rq->tasks_timeline = RB_ROOT_CACHED;
++	INIT_LIST_HEAD(&cfs_rq->aegis_pick);
+ 	cfs_rq->zero_vruntime = (u64)(-(1LL << 20));
+ 	raw_spin_lock_init(&cfs_rq->removed.lock);
+ }
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 9e1560249..887f1ee33 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -199,3 +199,9 @@ SCHED_FEAT(AEGIS_LATCAP, AEGIS_ON)
+  * slice; latency wakeups preempt it)
+  */
+ SCHED_FEAT(AEGIS_AUTOBG, AEGIS_ON)
++/*
++ * KERN-02 A3: waiting latency-class tasks are picked first, in wakeup order (the sched_ext
++ * version's latency queue), ignoring EEVDF eligibility; after AEGIS_PICK_MAX such picks in a row
++ * with other tasks waiting, one EEVDF pick. Experimental: off even with SCHED_AEGIS_DEFAULT.
++ */
++SCHED_FEAT(AEGIS_PICK, false)
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 6f446312e..fa58a9756 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -696,6 +696,8 @@ struct cfs_rq {
+ #endif
+ 
+ 	struct rb_root_cached	tasks_timeline;
++	struct list_head	aegis_pick;		/* AEGIS_PICK: waiting latency tasks, FIFO */
++	unsigned int		aegis_pick_run;		/* FIFO picks in a row */
+ 
+ 	/*
+ 	 * 'curr' points to the currently running entity on this cfs_rq.
+-- 
+2.56.1
+

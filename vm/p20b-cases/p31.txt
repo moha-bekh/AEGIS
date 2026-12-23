@@ -1,0 +1,11 @@
+# NAME MODE CONFIG SCENARIO DURATION_S [TARGET_GLOB]
+# Phase 31: C1d nice residual in switch-all (docs/phase-31.md). p10 implies --vclock-fresh
+# (ADR 0023) and the CCX bundle (ADR 0024); nwl = --no-wake-llc, vq = --vclock-queued.
+p10-sw-conform-a switchall p10 conform 0
+vq-sw-conform-a switchall p10+vq conform 0
+nwl-sw-conform-a switchall p10+nwl conform 0
+nwlvq-sw-conform-a switchall p10+nwl+vq conform 0
+p10-sw-conform-b switchall p10 conform 0
+vq-sw-conform-b switchall p10+vq conform 0
+nwl-sw-conform-b switchall p10+nwl conform 0
+nwlvq-sw-conform-b switchall p10+nwl+vq conform 0
